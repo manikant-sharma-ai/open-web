@@ -159,7 +159,7 @@ object FeatureSheets {
         val prefs = Prefs.get(activity)
         Sheets.formDialog(
             activity,
-            if (existing == null) "Add search engine" else "Edit search engine",
+            if (existing == null) "New Search Engine" else "Edit Search Engine",
             "Enter an HTTPS search URL. Use %s exactly once where the search terms should be inserted (most engines accept it in the query string, e.g. https://example.com/search?q=%s).",
             listOf(
                 Sheets.FieldSpec("Name", existing?.title.orEmpty(), "e.g. My Search"),

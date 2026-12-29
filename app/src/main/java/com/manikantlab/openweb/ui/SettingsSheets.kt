@@ -13,6 +13,8 @@ import com.manikantlab.openweb.confirmClearData
 import com.manikantlab.openweb.data.Prefs
 import com.manikantlab.openweb.data.TrackerStats
 import com.manikantlab.openweb.pickWallpaper
+import com.manikantlab.openweb.requestBookmarkExport
+import com.manikantlab.openweb.requestBookmarkImport
 import com.manikantlab.openweb.resetWallpaper
 import com.manikantlab.openweb.setDefaultBrowser
 
@@ -276,6 +278,27 @@ object SettingsSheets {
             }
             Controls.addRow(ctx, content, langRow)
 
+            Controls.addSection(ctx, content, "Reading & downloads")
+            Controls.addRow(ctx, content, Controls.sliderRow(
+                ctx, "Font / zoom", 50, 200, 5, prefs.fontZoom, { "$it%" }
+            ) { value ->
+                prefs.fontZoom = value
+                activity.applySettingsToAllTabs(reload = false)
+            }, 2)
+            val downloadLocRow = Sheets.row(
+                ctx, "Download location", "Exports go to /sdcard/Download/OpenWeb · files download into the private sandbox first",
+                R.drawable.ic_download, Sheets.chevron(ctx)
+            ) {
+                openAfter(d) { LibrarySheets.showDownloads(activity) }
+            }
+            Controls.addRow(ctx, content, downloadLocRow)
+            Controls.addRow(ctx, content, Controls.toggleRow(
+                ctx, "Built-in download manager",
+                "Locked on · HTTPS-only, executable file types refused, 512 MB limit, sandboxed files",
+                checked = true,
+                locked = true
+            ))
+
             Controls.addSection(ctx, content, "Media & sharing")
             Controls.addRow(ctx, content, Controls.toggleRow(
                 ctx, "External video player",
@@ -324,6 +347,38 @@ object SettingsSheets {
                 openAfter(d) { activity.confirmClearData() }
             }
             Controls.addRow(ctx, content, clearRow)
+
+            Controls.addSection(ctx, content, "Gestures & shortcuts")
+            val shortcutRow = Sheets.row(
+                ctx, "Gestures & shortcuts", "Home screen tiles, quick search shortcuts and toolbar actions",
+                R.drawable.ic_star, Sheets.chevron(ctx)
+            ) {
+                openAfter(d) { LibrarySheets.showShortcutManager(activity) }
+            }
+            Controls.addRow(ctx, content, shortcutRow, 2)
+
+            Controls.addSection(ctx, content, "Bookmarks backup")
+            val backupRow = Sheets.row(
+                ctx, "Import / export bookmarks", "Back up as JSON or HTML, or import bookmarks from a file",
+                R.drawable.ic_export, Sheets.chevron(ctx)
+            ) {
+                choose(
+                    activity, d, "Bookmarks backup",
+                    listOf(
+                        "Export as JSON" to "Save a JSON backup via the system file picker",
+                        "Export as HTML" to "Save a Netscape HTML bookmarks file",
+                        "Import bookmarks" to "Read bookmarks from a JSON or HTML file"
+                    ),
+                    -1
+                ) { idx ->
+                    when (idx) {
+                        0 -> activity.requestBookmarkExport("json")
+                        1 -> activity.requestBookmarkExport("html")
+                        2 -> activity.requestBookmarkImport()
+                    }
+                }
+            }
+            Controls.addRow(ctx, content, backupRow, 2)
 
             Controls.addSection(ctx, content, "Browser role")
             val defaultRow = Sheets.row(
