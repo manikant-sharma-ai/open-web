@@ -245,7 +245,7 @@ object MenuSheet {
     }
 }
 
-/** Executes any of the 28 customizable menu actions against the running browser. */
+/** Executes any of the 29 customizable menu actions against the running browser. */
 object MenuActions {
 
     fun run(activity: MainActivity, id: String) {

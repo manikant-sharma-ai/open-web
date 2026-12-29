@@ -21,7 +21,7 @@ import com.manikantlab.openweb.data.Prefs
 import com.manikantlab.openweb.data.SearchEngine
 import com.manikantlab.openweb.data.Security
 import com.manikantlab.openweb.data.SiteConfig
-import com.manikantlab.openweb.editShortcutDialog as editShortcutAction
+import com.manikantlab.openweb.editShortcutDialog
 import com.manikantlab.openweb.openTranslate
 import com.manikantlab.openweb.printCurrentPage
 import com.manikantlab.openweb.readerMode
@@ -50,7 +50,7 @@ object FeatureSheets {
     fun sharePage(activity: MainActivity) = activity.shareCurrentPage()
     fun addCurrentToHome(activity: MainActivity) = activity.addToHomeScreen()
     fun reportAbuse(activity: MainActivity) = activity.reportCurrentPage()
-    fun editShortcutDialog(activity: MainActivity, index: Int) = activity.editShortcutAction(index)
+    fun editShortcutDialog(activity: MainActivity, index: Int) = activity.editShortcutDialog(index)
 
     // ------------------------------------------------------------------ library bridge
 

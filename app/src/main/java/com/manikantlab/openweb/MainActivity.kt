@@ -614,8 +614,9 @@ class MainActivity : AppCompatActivity() {
 
         wv.webViewClient = object : android.webkit.WebViewClient() {
             override fun shouldOverrideUrlLoading(view: android.webkit.WebView?, request: android.webkit.WebResourceRequest?): Boolean {
-                val uri = request?.url ?: return false
-                return handleNavigation(tab, uri, request.isForMainFrame)
+                val req = request ?: return false
+                val uri = req.url ?: return false
+                return handleNavigation(tab, uri, req.isForMainFrame)
             }
 
             @Suppress("DEPRECATION")
@@ -670,8 +671,9 @@ class MainActivity : AppCompatActivity() {
             }
 
             override fun onReceivedError(view: android.webkit.WebView?, request: android.webkit.WebResourceRequest?, error: android.webkit.WebResourceError?) {
-                if (request?.isForMainFrame != true) return
-                val failedUrl = request.url?.toString() ?: return
+                val req = request ?: return
+                if (!req.isForMainFrame) return
+                val failedUrl = req.url?.toString() ?: return
                 if (isLocalUrl(failedUrl)) return
                 if (error?.errorCode == android.webkit.WebViewClient.ERROR_CANCELED) return
                 tab.loading = false
@@ -821,7 +823,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun interceptRequest(tab: BrowserTab, request: android.webkit.WebResourceRequest?): android.webkit.WebResourceResponse? {
-        val uri = request?.url ?: return null
+        val req = request ?: return null
+        val uri = req.url ?: return null
         val scheme = uri.scheme?.lowercase(Locale.US) ?: return Security.noContent()
         val host = uri.host?.lowercase(Locale.US) ?: return null
         if (scheme == "https" && host == Security.LOCAL_HOST) {
@@ -839,13 +842,13 @@ class MainActivity : AppCompatActivity() {
 
         val url = uri.toString()
         val site = siteConfigFor(tab.url)
-        val hideImages = !request.isForMainFrame && (prefs.blockImages || site?.blockImages == true) && (
+        val hideImages = !req.isForMainFrame && (prefs.blockImages || site?.blockImages == true) && (
             Security.isImageUrl(url) ||
-                request.requestHeaders?.entries?.any { (k, v) -> k.equals("Accept", true) && v.startsWith("image/", true) } == true
+                req.requestHeaders?.entries?.any { (k, v) -> k.equals("Accept", true) && v.startsWith("image/", true) } == true
             )
         if (hideImages) return Security.noContent()
 
-        com.manikantlab.openweb.data.NetworkLog.recordRequest(url, request.isForMainFrame)
+        com.manikantlab.openweb.data.NetworkLog.recordRequest(url, req.isForMainFrame)
         if (com.manikantlab.openweb.data.Sniffer.sniffable(url)) {
             runOnUiThread {
                 if (!sniffedUrls.contains(url)) {

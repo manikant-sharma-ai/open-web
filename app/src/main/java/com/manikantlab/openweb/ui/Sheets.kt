@@ -152,8 +152,8 @@ object Sheets {
         subtitle: String? = null,
         iconRes: Int? = null,
         trailing: View? = null,
-        onClick: (() -> Unit)? = null,
-        danger: Boolean = false
+        danger: Boolean = false,
+        onClick: (() -> Unit)? = null
     ): LinearLayout {
         val p = PaletteManager.current(ctx)
         val row = LinearLayout(ctx).apply {

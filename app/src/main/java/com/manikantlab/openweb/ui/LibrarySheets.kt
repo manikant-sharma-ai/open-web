@@ -25,9 +25,12 @@ import com.manikantlab.openweb.data.SavedPage
 import com.manikantlab.openweb.data.Security
 import com.manikantlab.openweb.data.Sniffer
 import com.manikantlab.openweb.data.TrackerStats
+import com.manikantlab.openweb.addCurrentBookmark
 import com.manikantlab.openweb.deleteDownloadRecord
+import com.manikantlab.openweb.editShortcutDialog
 import com.manikantlab.openweb.exportDownloadRecord
 import com.manikantlab.openweb.openDownloadRecord
+import com.manikantlab.openweb.saveCurrentPage
 import com.manikantlab.openweb.ui.widgets.AddNewTabView
 import com.manikantlab.openweb.ui.widgets.DownloadButtonView
 import com.manikantlab.openweb.ui.widgets.SavedPageCardView
@@ -740,7 +743,7 @@ object LibrarySheets {
                     for (col in 0 until 2) {
                         if (i < tabsNow.size) {
                             val idx = i
-                            val card = tabCard(ctx, tabsNow[i], idx, idx == activeIdx, p, true) { openTab(idx) } { closeTabAt(idx) }
+                            val card = tabCard(ctx, tabsNow[i], idx, idx == activeIdx, p, true, onOpen = { openTab(idx) }, onClose = { closeTabAt(idx) })
                             row.addView(card, LinearLayout.LayoutParams(0, Ui.dp(ctx, 116), 1f).apply {
                                 if (col == 0) marginEnd = Ui.dp(ctx, 5) else marginStart = Ui.dp(ctx, 5)
                             })
