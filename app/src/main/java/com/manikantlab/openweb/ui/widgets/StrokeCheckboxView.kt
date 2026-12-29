@@ -124,6 +124,6 @@ class StrokeCheckboxView @JvmOverloads constructor(
 
 /** Local density helper so widgets do not depend on Activity context. */
 internal object UiDp {
-    fun px(context: Context, dp: Float): Int =
-        (dp * context.resources.displayMetrics.density + 0.5f).toInt()
+    fun px(context: Context, dp: Number): Int =
+        (dp.toFloat() * context.resources.displayMetrics.density + 0.5f).toInt()
 }

@@ -65,7 +65,7 @@ class SearchBarView @JvmOverloads constructor(
         editText = EditText(context)
         editText.background = null
         editText.hint = "Search or type URL"
-        editText.hintTextColor = palette.hint
+        editText.setHintTextColor(palette.hint)
         editText.setTextColor(palette.text)
         editText.textSize = 16f
         editText.isSingleLine = true

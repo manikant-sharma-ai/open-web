@@ -45,6 +45,9 @@ object Security {
     }
 
     /** Exact host or any parent domain match, e.g. ads.example.doubleclick.net -> doubleclick.net. */
+    fun hostOf(url: String): String =
+        runCatching { Uri.parse(url).host }.getOrNull()?.lowercase()?.removePrefix("www.") ?: ""
+
     fun isBlocked(host: String, blocklist: Set<String>): Boolean {
         var cur = host.lowercase().trimEnd('.')
         while (cur.isNotEmpty()) {

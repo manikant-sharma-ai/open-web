@@ -1,0 +1,256 @@
+package com.manikantlab.openweb.data
+
+import android.content.ContentValues
+import android.content.Context
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.provider.MediaStore
+import android.webkit.MimeTypeMap
+import android.webkit.URLUtil
+import java.io.File
+import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.Locale
+
+/**
+ * Hardened, on-device download manager.
+ *
+ * Sandboxing rules (never configurable from UI):
+ *  - only https:// download URLs are accepted (http is upgraded first, never downgraded);
+ *  - redirects are followed manually and must stay on https;
+ *  - filenames are sanitized, cannot contain path separators / traversal, and dangerous
+ *    executable extensions are refused;
+ *  - bytes are written inside the app-scoped external Download directory and only the final
+ *    verified file is exposed through the FileProvider;
+ *  - nothing is ever handed to an external download manager.
+ */
+object Downloads {
+    const val MAX_BYTES: Long = 512L * 1024L * 1024L
+
+    private val BLOCKED_EXT = setOf(
+        "apk", "apks", "xapk", "exe", "msi", "bat", "cmd", "com", "scr", "pif",
+        "vbs", "vbe", "ps1", "sh", "bash", "jar", "bin", "run", "deb", "rpm"
+    )
+
+    private val MIME_BY_EXT = mapOf(
+        "pdf" to "application/pdf",
+        "zip" to "application/zip",
+        "epub" to "application/epub+zip",
+        "png" to "image/png",
+        "jpg" to "image/jpeg",
+        "jpeg" to "image/jpeg",
+        "gif" to "image/gif",
+        "webp" to "image/webp",
+        "svg" to "image/svg+xml",
+        "mp3" to "audio/mpeg",
+        "m4a" to "audio/mp4",
+        "ogg" to "audio/ogg",
+        "wav" to "audio/wav",
+        "mp4" to "video/mp4",
+        "webm" to "video/webm",
+        "mkv" to "video/x-matroska",
+        "txt" to "text/plain",
+        "html" to "text/html",
+        "htm" to "text/html",
+        "json" to "application/json",
+        "doc" to "application/msword",
+        "docx" to "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" to "application/vnd.ms-excel",
+        "xlsx" to "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" to "application/vnd.ms-powerpoint",
+        "pptx" to "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+    )
+
+    fun dir(context: Context): File {
+        val base = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: File(context.filesDir, "Download")
+        return File(base, "OpenWeb").apply { mkdirs() }
+    }
+
+    fun displayLocation(): String = "/sdcard/Download/OpenWeb (sandboxed)"
+
+    fun extensionOf(name: String): String {
+        val clean = name.substringBefore('?').substringBefore('#')
+        return clean.substringAfterLast('.', "").lowercase(Locale.US)
+    }
+
+    fun isBlockedExtension(name: String): Boolean = extensionOf(name) in BLOCKED_EXT
+
+    /** Returns a safe local filename or null when the suggested name is inherently dangerous. */
+    fun sanitizeFilename(suggested: String?, fallbackUrl: String): String? {
+        var name = (suggested ?: "").substringAfterLast('/').substringAfterLast('\\')
+        name = name.replace(Regex("[\\u0000-\\u001F\\u007F]"), "")
+        name = name.replace(Regex("[^A-Za-z0-9._ ()\\-]"), "_").trim().trim('.')
+        if (name.isEmpty()) name = URLUtil.guessFileName(fallbackUrl, null, null)
+        name = name.replace(Regex("[^A-Za-z0-9._ ()\\-]"), "_").trim().trim('.')
+        if (name.isEmpty()) name = "download"
+        if (name.length > 96) {
+            val ext = name.substringAfterLast('.', "")
+            val stem = name.substringBeforeLast('.', name).take(80)
+            name = if (ext.isNotEmpty() && ext.length <= 10) "$stem.$ext" else name.take(96)
+        }
+        if (isBlockedExtension(name)) return null
+        return name
+    }
+
+    fun uniqueFile(dir: File, name: String): File {
+        val direct = File(dir, name)
+        if (!direct.exists()) return direct
+        val stem = name.substringBeforeLast('.', name)
+        val ext = if (name.contains('.')) "." + name.substringAfterLast('.') else ""
+        var i = 1
+        while (i < 1000) {
+            val candidate = File(dir, "$stem ($i)$ext")
+            if (!candidate.exists()) return candidate
+            i++
+        }
+        return File(dir, "$stem-${System.currentTimeMillis()}$ext")
+    }
+
+    fun mimeFor(name: String, serverMime: String?): String {
+        if (!serverMime.isNullOrBlank() && serverMime != "application/octet-stream" && serverMime.length < 100) {
+            return serverMime.substringBefore(';').trim()
+        }
+        val ext = extensionOf(name)
+        return MIME_BY_EXT[ext] ?: MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
+    }
+
+    fun httpsOnly(raw: String): String? {
+        val s = raw.trim()
+        if (!s.startsWith("https://", true) && !s.startsWith("http://", true)) return null
+        return Security.httpsUpgrade(s)
+    }
+
+    fun start(
+        context: Context,
+        rawUrl: String,
+        suggestedName: String?,
+        serverMime: String?,
+        contentLength: Long,
+        onUpdate: (record: DownloadRecord, progress: Int, state: Int, message: String?) -> Unit
+    ): Boolean {
+        val url = httpsOnly(rawUrl) ?: return false
+        val baseName = sanitizeFilename(suggestedName, url) ?: return false
+        val app = context.applicationContext
+        val prefs = Prefs.get(app)
+        val dir = dir(app)
+        val target = uniqueFile(dir, baseName)
+        val mime = mimeFor(target.name, serverMime)
+        val id = System.currentTimeMillis()
+        val record = DownloadRecord(id, target.name, url, id, mime)
+        prefs.addDownload(record)
+
+        val main = Handler(Looper.getMainLooper())
+        Thread {
+            fun emit(progress: Int, state: Int, message: String?) {
+                main.post { onUpdate(record, progress, state, message) }
+            }
+            val part = File(dir, target.name + ".part")
+            var conn: HttpURLConnection? = null
+            try {
+                emit(0, STATE_RUNNING, null)
+                var current = URL(url)
+                var redirects = 0
+                var response: HttpURLConnection
+                while (true) {
+                    conn = (current.openConnection() as HttpURLConnection).apply {
+                        connectTimeout = 20_000
+                        readTimeout = 30_000
+                        instanceFollowRedirects = false
+                        requestMethod = "GET"
+                        setRequestProperty("User-Agent", Security.MOBILE_UA)
+                        setRequestProperty("Accept-Encoding", "identity")
+                    }
+                    val code = conn.responseCode
+                    if (code in 300..399) {
+                        val location = conn.getHeaderField("Location")
+                        conn.disconnect()
+                        if (location.isNullOrBlank() || redirects >= 5) throw IllegalStateException("Too many redirects")
+                        val next = URL(current, location).toString()
+                        if (!next.startsWith("https://", true)) throw IllegalStateException("Insecure redirect blocked")
+                        current = URL(next)
+                        redirects++
+                        continue
+                    }
+                    if (code !in 200..299) throw IllegalStateException("Server returned HTTP $code")
+                    response = conn
+                    break
+                }
+                val declared = response.contentLengthLong
+                if (contentLength > MAX_BYTES || declared > MAX_BYTES) throw IllegalStateException("File exceeds 512 MB sandbox limit")
+                val total = if (declared > 0) declared else contentLength
+                var written = 0L
+                var lastPercent = -1
+                response.inputStream.use { input ->
+                    FileOutputStream(part).use { out ->
+                        val buf = ByteArray(32 * 1024)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            written += n
+                            if (written > MAX_BYTES) throw IllegalStateException("File exceeds 512 MB sandbox limit")
+                            out.write(buf, 0, n)
+                            val pct = if (total > 0) ((written * 100) / total).toInt().coerceIn(0, 99) else -1
+                            if (pct != lastPercent) {
+                                lastPercent = pct
+                                emit(pct, STATE_RUNNING, null)
+                            }
+                        }
+                        out.flush()
+                    }
+                }
+                if (part.length() == 0L) throw IllegalStateException("Empty file")
+                if (target.exists()) target.delete()
+                if (!part.renameTo(target)) throw IllegalStateException("Could not finalize sandboxed file")
+                emit(100, STATE_DONE, target.absolutePath)
+            } catch (t: Throwable) {
+                runCatching { part.delete() }
+                runCatching { target.delete() }
+                prefs.removeDownload(record.id)
+                emit(0, STATE_FAILED, t.message ?: "Download failed")
+            } finally {
+                runCatching { conn?.disconnect() }
+            }
+        }.start()
+        return true
+    }
+
+    const val STATE_RUNNING = 0
+    const val STATE_DONE = 1
+    const val STATE_FAILED = 2
+
+    fun fileFor(context: Context, record: DownloadRecord): File? {
+        val dir = dir(context)
+        val f = File(dir, record.name)
+        return if (f.exists() && f.canonicalPath.startsWith(dir.canonicalPath + File.separator)) f else null
+    }
+
+    fun delete(context: Context, record: DownloadRecord) {
+        runCatching { fileFor(context, record)?.delete() }
+        Prefs.get(context).removeDownload(record.id)
+    }
+
+    /** Copies a sandboxed download into public Downloads/OpenWeb. Only available on Android 10+. */
+    fun exportToPublicDownloads(context: Context, record: DownloadRecord): String? {
+        if (Build.VERSION.SDK_INT < 29) return null
+        val file = fileFor(context, record) ?: return null
+        val resolver = context.contentResolver
+        val values = ContentValues().apply {
+            put(MediaStore.Downloads.DISPLAY_NAME, record.name)
+            put(MediaStore.Downloads.MIME_TYPE, record.mime)
+            put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/OpenWeb")
+            put(MediaStore.Downloads.IS_PENDING, 1)
+        }
+        val uri: Uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return null
+        return runCatching {
+            resolver.openOutputStream(uri)?.use { out -> file.inputStream().use { it.copyTo(out) } }
+                ?: throw IllegalStateException("No output stream")
+            val done = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
+            resolver.update(uri, done, null, null)
+            "/sdcard/Download/OpenWeb/${record.name}"
+        }.getOrNull()
+    }
+}
