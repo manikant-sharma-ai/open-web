@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Open Web monochrome palette — Light -->
+    <color name="bg">#FFFFFFFF</color>
+    <color name="surface">#FFFFFFFF</color>
+    <color name="surface_2">#FFF5F5F5</color>
+    <color name="bg_alt">#FFF5F5F5</color>
+    <color name="ink">#FF0D0D0D</color>
+    <color name="ink_2">#FF4A4A4A</color>
+    <color name="ink_3">#FF8A8A8A</color>
+    <color name="line">#FFE4E4E4</color>
+    <color name="danger">#FFB3261E</color>
+    <color name="launcher_background">#FF0D0D0D</color>
+</resources>

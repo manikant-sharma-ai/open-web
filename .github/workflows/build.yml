@@ -1,0 +1,82 @@
+name: Build Open Web APK
+
+on:
+  push:
+    branches: [ main ]
+    tags:
+      - 'v*'
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-debug:
+    name: Assemble OpenWeb-v0.1.apk
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Make Gradle wrapper executable
+        run: chmod +x ./gradlew
+
+      - name: Build debug APK
+        run: ./gradlew assembleDebug --no-daemon --stacktrace
+
+      - name: Prepare named APK
+        run: |
+          ls -la app/build/outputs/apk/debug/
+          cp app/build/outputs/apk/debug/app-debug.apk OpenWeb-v0.1.apk
+
+      - name: Upload debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenWeb-v0.1-apk
+          path: |
+            app/build/outputs/apk/debug/app-debug.apk
+            OpenWeb-v0.1.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      # Push to main -> rolling "latest" release carrying OpenWeb-v0.1.apk
+      - name: Publish / update latest GitHub Release
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Open Web v0.1 (latest debug build)
+          tag_name: latest
+          body: |
+            Open Web v0.1 — latest debug build from `main` (${{ github.sha }}).
+
+            Download the APK below: `OpenWeb-v0.1.apk` (debug-signed, for testing).
+
+            - Locked-on hardened security: third-party cookies blocked, built-in tracker blocker, HTTPS-first, SSL errors always cancelled, sandboxed downloads, zero telemetry.
+            - Pure black & white monochrome UI with Light / Dark / Pure AMOLED Black modes.
+            - Via-style minimalist customization + Soul-style flexible menus, search engines, shortcuts and offline saved pages.
+          make_latest: true
+          files: OpenWeb-v0.1.apk
+          overwrite_files: true
+
+      # Version tag push (v*) -> versioned release
+      - name: Publish versioned GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Open Web ${{ github.ref_name }}
+          tag_name: ${{ github.ref_name }}
+          generate_release_notes: true
+          files: OpenWeb-v0.1.apk
+          overwrite_files: true
