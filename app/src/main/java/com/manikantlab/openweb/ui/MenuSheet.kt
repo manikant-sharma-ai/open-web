@@ -245,15 +245,13 @@ object MenuSheet {
     }
 }
 
-/** Executes any of the 29 customizable menu actions against the running browser. */
+/** Executes any of the 28 customizable menu actions against the running browser. */
 object MenuActions {
 
     fun run(activity: MainActivity, id: String) {
         val tab = activity.activeTab
         val prefs = activity.prefs
         when (id) {
-            "new_tab" -> activity.createTab(activate = true)
-
             "night_mode" -> activity.toggleNightMode()
 
             "desktop_site" -> {

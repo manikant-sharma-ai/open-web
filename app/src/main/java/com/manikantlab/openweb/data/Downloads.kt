@@ -70,7 +70,7 @@ object Downloads {
         return File(base, "OpenWeb").apply { mkdirs() }
     }
 
-    fun displayLocation(): String = "/sdcard/Download/OpenWeb (sandboxed)"
+    fun displayLocation(): String = "app-private storage (OpenWeb sandbox)"
 
     fun extensionOf(name: String): String {
         val clean = name.substringBefore('?').substringBefore('#')
