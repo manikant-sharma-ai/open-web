@@ -463,11 +463,11 @@ class MainActivity : AppCompatActivity() {
         (addressBar.parent as? ViewGroup)?.removeView(addressBar)
         if (prefs.addressBarBottom) {
             bottomSlot.addView(addressBar, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, Ui.dp(this, 46)).apply {
-                setMargins(Ui.dp(this, 10), Ui.dp(this, 4), Ui.dp(this, 10), Ui.dp(this, 2))
+                setMargins(Ui.dp(this@MainActivity, 10), Ui.dp(this@MainActivity, 4), Ui.dp(this@MainActivity, 10), Ui.dp(this@MainActivity, 2))
             })
         } else {
             topSlot.addView(addressBar, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, Ui.dp(this, 46)).apply {
-                setMargins(Ui.dp(this, 10), Ui.dp(this, 6), Ui.dp(this, 10), Ui.dp(this, 4))
+                setMargins(Ui.dp(this@MainActivity, 10), Ui.dp(this@MainActivity, 6), Ui.dp(this@MainActivity, 10), Ui.dp(this@MainActivity, 4))
             })
         }
     }
@@ -664,18 +664,12 @@ class MainActivity : AppCompatActivity() {
                 saveSession()
             }
 
-            override fun onReceivedTitle(view: android.webkit.WebView?, title: String?) {
-                if (!title.isNullOrBlank() && tab.title != title) {
-                    tab.title = title
-                }
-            }
-
             override fun onReceivedError(view: android.webkit.WebView?, request: android.webkit.WebResourceRequest?, error: android.webkit.WebResourceError?) {
                 val req = request ?: return
                 if (!req.isForMainFrame) return
                 val failedUrl = req.url?.toString() ?: return
                 if (isLocalUrl(failedUrl)) return
-                if (error?.errorCode == android.webkit.WebViewClient.ERROR_CANCELED) return
+                if (error?.description?.contains("ERR_ABORTED", ignoreCase = true) == true) return
                 tab.loading = false
                 tab.retryUrl = failedUrl
                 tab.retryTitle = tab.title
@@ -1067,7 +1061,7 @@ class MainActivity : AppCompatActivity() {
         pill.addView(undo)
         wrap.addView(pill, FrameLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER))
         root.addView(wrap, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
-            bottomMargin = Ui.dp(this, 84)
+            bottomMargin = Ui.dp(this@MainActivity, 84)
         })
         android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({ runCatching { root.removeView(wrap) } }, 4200L)
     }

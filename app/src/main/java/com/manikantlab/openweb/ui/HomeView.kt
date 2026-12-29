@@ -79,7 +79,7 @@ class HomeView(context: android.content.Context) : FrameLayout(context) {
         content.orientation = LinearLayout.VERTICAL
         content.gravity = Gravity.CENTER_HORIZONTAL
         content.setPadding(Ui.dp(context, 20), Ui.dp(context, 26), Ui.dp(context, 20), Ui.dp(context, 32))
-        scroll.addView(content, ScrollView.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        scroll.addView(content, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
 
         // ---- Logo ----
         logo = ImageView(context)
