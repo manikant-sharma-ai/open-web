@@ -1,0 +1,144 @@
+{
+  "schema_version": 1,
+  "project": "Open Web",
+  "repo": "manikant-sharma-ai/open-web",
+  "branch": "v0.3-dev",
+  "current_node": "NODE_1_BUG_HUNT",
+  "global_iteration": 0,
+  "max_iterations_per_node": 3,
+  "max_loops": 15,
+  "node_iterations": {
+    "NODE_1_BUG_HUNT": 0,
+    "NODE_2_UI_UX": 0,
+    "NODE_3_USER_QA": 0,
+    "NODE_4_RELEASE": 0
+  },
+  "blocked": false,
+  "block_reason": null,
+  "gate_status": {
+    "NODE_1_BUG_HUNT": "open",
+    "NODE_2_UI_UX": "pending",
+    "NODE_3_USER_QA": "pending",
+    "NODE_4_RELEASE": "pending"
+  },
+  "graph": {
+    "nodes": [
+      "NODE_1_BUG_HUNT",
+      "NODE_2_UI_UX",
+      "NODE_3_USER_QA",
+      "NODE_4_RELEASE"
+    ],
+    "edges": [
+      "NODE_1_BUG_HUNT -> NODE_2_UI_UX (gate pass by bug-hunter-lead)",
+      "NODE_2_UI_UX -> NODE_3_USER_QA (gate pass by ux-director)",
+      "NODE_3_USER_QA -> NODE_4_RELEASE (3/3 tester approvals)",
+      "NODE_3_USER_QA -> NODE_1_BUG_HUNT (functional/security defect)",
+      "NODE_3_USER_QA -> NODE_2_UI_UX (UI/UX/icon/glass defect)",
+      "NODE_4_RELEASE -> DONE (CI green on v0.3-dev)",
+      "NODE_4_RELEASE -> NODE_1_BUG_HUNT (functional/security CI failure)",
+      "NODE_4_RELEASE -> NODE_2_UI_UX (UI/resource CI failure)"
+    ]
+  },
+  "active_defects": [
+    {
+      "id": "DEF-01",
+      "title": "Toolbar overlap: addressShell and dockShell collide in the active slot",
+      "severity": "high",
+      "category": "functional/ui",
+      "reported_in": "v0.2",
+      "status": "open",
+      "route_to": "NODE_1_BUG_HUNT",
+      "owner_agents": ["core-fixer", "bug-hunter-lead"],
+      "symptoms": [
+        "placeAddressBar inserts both addressShell and dockShell into topSlot or bottomSlot.",
+        "Navigation icons collide on top of URL text in the toolbar."
+      ],
+      "acceptance": [
+        "addressShell and dockShell never overlap in any of the 4 toolbar modes (Bottom default, Top, Sandwich, Compact).",
+        "URL text and navigation controls have non-overlapping bounds with at least 48dp touch targets.",
+        "Toolbar remains a floating Liquid Glass capsule and does not regress security chrome.",
+        "[DEVICE CHECK NEEDED] visual confirmation on a real device/emulator for every toolbar mode."
+      ],
+      "evidence": "pending"
+    },
+    {
+      "id": "DEF-02",
+      "title": "Public HTTPS sites fail (github.com, duckduckgo.com): error page or blank screen",
+      "severity": "critical",
+      "category": "functional/security",
+      "reported_in": "v0.2",
+      "status": "open",
+      "route_to": "NODE_1_BUG_HUNT",
+      "owner_agents": ["core-fixer", "lifecycle-fixer", "bug-hunter-lead"],
+      "symptoms": [
+        "github.com and duckduckgo.com show 'This page could not be loaded' or a blank screen.",
+        "Suspected forced desktop UA and mediaPlaybackRequiresUserGesture bugs in applyTabSettings.",
+        "Suspected redirect/intercept/script failures must be traced.",
+        "onReceivedError can overwrite onReceivedSslError; error copy lacks concise real error codes."
+      ],
+      "acceptance": [
+        "applyTabSettings no longer forces a broken desktop UA or mediaPlaybackRequiresUserGesture behavior for default public browsing.",
+        "Redirect handling, shouldInterceptRequest and user-script injection traced and fixed without disabling security.",
+        "onReceivedError never overwrites onReceivedSslError; SSL/TLS errors are always cancelled with no bypass.",
+        "Friendly Error Card shows a concise real error code (e.g. ERR_NAME_NOT_RESOLVED, ERR_CERT_*) plus plain-English copy.",
+        "Protected assets (28 menu items, 8 Uiverse MIT headers) and all security locks remain intact.",
+        "[DEVICE CHECK NEEDED] live load verification for https://github.com and https://duckduckgo.com."
+      ],
+      "evidence": "pending"
+    },
+    {
+      "id": "DEF-03",
+      "title": "Localhost dev whitelist blocked for localhost:6080 and localhost:8080",
+      "severity": "high",
+      "category": "functional/security",
+      "reported_in": "v0.2",
+      "status": "open",
+      "route_to": "NODE_1_BUG_HUNT",
+      "owner_agents": ["core-fixer", "bug-hunter-lead"],
+      "symptoms": [
+        "http://localhost:6080/ triggers the private-network SSRF block even when whitelisted.",
+        "localhost:8080 whitelist behavior is unreliable (case/port normalization)."
+      ],
+      "acceptance": [
+        "Whitelist entries and URL checks normalize case-insensitively to localhost:<port> / 127.0.0.1:<port> with explicit valid ports 1-65535.",
+        "http://localhost:6080/ and http://localhost:8080/ work when their exact host:port is whitelisted.",
+        "Friendly Error Card offers one-tap localhost allow ONLY for exact localhost/127.0.0.1 URLs+ports.",
+        "Public HTTPS-First is unchanged; LAN/metadata hosts (192.168.*, 10.*, 172.16-31.*, 169.254.169.254, fc00::/7, fe80::/10, ::1, numeric forms) remain blocked.",
+        "[DEVICE CHECK NEEDED] manual verification of http://localhost:6080/ and http://localhost:8080/."
+      ],
+      "evidence": "pending"
+    },
+    {
+      "id": "DEF-04",
+      "title": "Menu/Tabs top bleed and inconsistent/crude icons",
+      "severity": "medium",
+      "category": "ui/ux",
+      "reported_in": "v0.2",
+      "status": "open",
+      "route_to": "NODE_1_BUG_HUNT",
+      "ui_fix_node": "NODE_2_UI_UX",
+      "owner_agents": ["bug-hunter-lead", "glass-architect", "via-ux-builder", "ux-director"],
+      "symptoms": [
+        "Bottom sheets for Menu and Tabs bleed into/over the top toolbar.",
+        "Icons are crude and inconsistent across the app."
+      ],
+      "acceptance": [
+        "Menu, Tabs and all sheets respect top system insets and toolbar bounds in all 4 toolbar modes; no top bleed.",
+        "All ic_*.xml drawables unified as 24dp monochrome Lucide-style VectorDrawables with strokeWidth 1.75, round caps/joins, tintable.",
+        "All 28 menu items render grouped (Core/Tools/Extra tools) and are reachable with 48dp targets.",
+        "8 Uiverse components keep exact MIT headers and behavior.",
+        "Node 1 gate requires root-cause audit + exact handoff; DEF-04 must be fully fixed and verified before Node 2 gate passes.",
+        "[DEVICE CHECK NEEDED] visual verification on a real device/emulator."
+      ],
+      "evidence": "pending"
+    }
+  ],
+  "release_target": {
+    "versionName": "0.3.0",
+    "versionCode": 3,
+    "apk": "OpenWeb-v0.3.apk",
+    "workflow": "build.yml",
+    "ref": "v0.3-dev"
+  },
+  "last_edge_reason": "Bootstrap initialized on v0.3-dev from main (d463f23); awaiting first NODE_1_BUG_HUNT audit. DEF-01..DEF-04 active."
+}
