@@ -126,6 +126,7 @@ class MainActivity : AppCompatActivity() {
     internal var overlayView: View? = null
     internal var overlayKind: String = ""
     internal var overlayBackHandler: (() -> Boolean)? = null
+    private var backCallback: OnBackPressedCallback? = null
 
     internal var chromeHidden: Boolean = false
     internal var pendingPermissionGrant: ((Boolean) -> Unit)? = null
@@ -276,9 +277,10 @@ class MainActivity : AppCompatActivity() {
         TrackerStats.onChange = {
             runOnUiThread { if (::homeView.isInitialized) homeView.updateTrackerBadge() }
         }
-        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+        backCallback = object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() = handleBack()
-        })
+        }
+        onBackPressedDispatcher.addCallback(this, backCallback!!)
         applyOrientation()
         restoreOrCreateTabs()
         handleIntent(intent)
@@ -767,9 +769,30 @@ class MainActivity : AppCompatActivity() {
         if (Build.VERSION.SDK_INT >= 26) s.safeBrowsingEnabled = true
         s.userAgentString = Security.resolveUserAgent(prefs, tab.uaMode, desktop)
         // Hardened cookie policy: third-party cookies are never accepted on any WebView.
+        // CookieManager is process-wide, so per-site "Cookies & storage" blocking is enforced
+        // per origin (purge + JS shim + disabled DOM storage) without breaking other tabs.
         val cm = CookieManager.getInstance()
-        cm.setAcceptCookie(cookiesAllowed)
+        cm.setAcceptCookie(true)
         cm.setAcceptThirdPartyCookies(wv, false)
+        if (!cookiesAllowed && host.isNotEmpty()) clearSiteCookieState(host)
+    }
+
+    /** Wipes cookies and web storage for a single host whose Cookies & storage rule is Block. */
+    private fun clearSiteCookieState(host: String) {
+        val h = host.trim().lowercase(Locale.US)
+        if (h.isEmpty()) return
+        runCatching {
+            val cm = CookieManager.getInstance()
+            listOf(h, "www.$h").distinct().forEach { name ->
+                val base = "https://$name/"
+                val existing = cm.getCookie(base) ?: return@forEach
+                existing.split(';').map { it.substringBefore('=').trim() }.filter { it.isNotEmpty() }.forEach { cookieName ->
+                    cm.setCookie(base, "$cookieName=; Max-Age=0; Path=/; Secure; SameSite=Lax")
+                }
+            }
+            cm.flush()
+        }
+        runCatching { android.webkit.WebStorage.getInstance().deleteOrigin("https://$h") }
     }
 
     internal fun applySettingsToAllTabs(reload: Boolean = false) {
@@ -855,6 +878,10 @@ class MainActivity : AppCompatActivity() {
                     if (!tab.home) addressBar.setUrl(tab.url)
                 }
                 recordHistory(tab, url)
+                val finishedHost = tab.host()
+                if (finishedHost.isNotEmpty() && prefs.sitePermDecision(finishedHost, SitePerm.COOKIES) == SitePerm.STATE_BLOCK) {
+                    clearSiteCookieState(finishedHost)
+                }
                 if (url != null && !isLocalUrl(url)) {
                     injectUserScripts(tab)
                     if (prefs.forceZoom) runCatching { tab.webView.evaluateJavascript(FORCE_ZOOM_JS, null) }
@@ -1235,6 +1262,9 @@ class MainActivity : AppCompatActivity() {
         } else {
             sb.append("(function(){try{if(window.Notification){window.Notification.requestPermission=function(cb){if(cb)cb('granted');return Promise.resolve('granted');};}}catch(e){}})();")
         }
+        if (prefs.sitePermDecision(host, SitePerm.COOKIES) == SitePerm.STATE_BLOCK) {
+            sb.append("(function(){try{Object.defineProperty(document,'cookie',{configurable:false,get:function(){return '';},set:function(v){}});}catch(e){}})();")
+        }
         return sb.toString()
     }
 
@@ -1318,6 +1348,17 @@ class MainActivity : AppCompatActivity() {
     }
 
     internal fun openExternalUrl(url: String, mime: String? = null) {
+        // "Disable Custom Tabs": plain web links stay inside Open Web instead of being handed to
+        // a Custom Tabs provider / external browser. MIME-specific handoffs (external video player,
+        // downloads) still target the matching external app.
+        if (mime == null && prefs.disableCustomTabs && (url.startsWith("https://", true) || url.startsWith("http://", true))) {
+            val prepared = prepareNavigationUrl(url)
+            if (prepared != null) {
+                openUrlNewTab(prepared)
+                Sheets.toast(this, "Opened in a new Open Web tab")
+                return
+            }
+        }
         val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
         if (mime != null) intent.setDataAndType(Uri.parse(url), mime)
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -1699,6 +1740,7 @@ class MainActivity : AppCompatActivity() {
         updateTabBadge()
         updateNav()
         syncLoading()
+        refreshBackCallback()
     }
 
     internal fun updateNav() {
@@ -1820,6 +1862,7 @@ class MainActivity : AppCompatActivity() {
         findInput.requestFocus()
         findInput.selectAll()
         Ui.showKeyboard(findInput)
+        refreshBackCallback()
     }
 
     internal fun closeFindBar() {
@@ -1830,6 +1873,7 @@ class MainActivity : AppCompatActivity() {
         findCount.text = ""
         activeTab?.webView?.clearMatches()
         Ui.hideKeyboard(findInput)
+        refreshBackCallback()
     }
 
     internal fun enterFullscreen() {
@@ -1847,6 +1891,27 @@ class MainActivity : AppCompatActivity() {
 
     internal fun toggleFullscreen() {
         if (fullscreen) exitFullscreen() else enterFullscreen()
+    }
+
+    private fun canHandleInAppBack(): Boolean {
+        if (overlayView != null) return true
+        if (fullscreen) return true
+        if (::findBar.isInitialized && findBar.visibility == View.VISIBLE) return true
+        if (chromeHidden && prefs.autoHideToolbar) return true
+        if (tabs.size > 1) return true
+        val tab = activeTab ?: return false
+        return !tab.home
+    }
+
+    /**
+     * Predictive back (Android 13+, opted in via the manifest) only plays its system animation
+     * when no [OnBackPressedCallback] consumes the gesture. At the root home screen we therefore
+     * let the system finish the activity when predictive back is allowed, and keep the classic
+     * callback enabled when the user disables predictive back or when there is in-app state to pop.
+     */
+    internal fun refreshBackCallback() {
+        val cb = backCallback ?: return
+        cb.isEnabled = prefs.disablePredictiveBack || canHandleInAppBack()
     }
 
     private fun handleBack() {
@@ -2034,6 +2099,7 @@ class MainActivity : AppCompatActivity() {
         view.alpha = 0f
         view.translationY = Ui.dp(this, 14).toFloat()
         view.animate().alpha(1f).translationY(0f).setDuration(200L).start()
+        refreshBackCallback()
     }
 
     internal fun closeOverlay() {
@@ -2043,6 +2109,7 @@ class MainActivity : AppCompatActivity() {
         overlayBackHandler = null
         downloadUiUpdater = null
         if (v != null) runCatching { root.removeView(v) }
+        refreshBackCallback()
     }
 
     // ------------------------------------------------------------------ text to speech

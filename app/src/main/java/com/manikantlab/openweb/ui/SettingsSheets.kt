@@ -436,7 +436,7 @@ object SettingsSheets {
                 },
                 Controls.toggleRow(ctx, "Disable predictive back", "Use classic back handling instead of system predictive animations", prefs.disablePredictiveBack) {
                     prefs.disablePredictiveBack = it
-                    Sheets.toast(ctx, "Applies after reopening the page")
+                    activity.refreshBackCallback()
                 }
             ))
 
