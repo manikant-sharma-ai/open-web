@@ -54,7 +54,7 @@ object MenuSheet {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(Ui.dp(ctx, 12), Ui.dp(ctx, 8), Ui.dp(ctx, 12), Ui.dp(ctx, 8))
-                background = Ui.round(ctx, 16f, p.surface2, p.line, 1f)
+                background = Glass.drawable(ctx, 16f, p, level = 1)
             }
             strip.addView(Ui.image(ctx, R.drawable.ic_shield, p.text2, 15), LinearLayout.LayoutParams(Ui.dp(ctx, 15), Ui.dp(ctx, 15)))
             val stripText = Ui.text(
@@ -128,7 +128,7 @@ object MenuSheet {
             isClickable = true
             background = Ui.selectableBg(ctx, true)
         }
-        val box = FrameLayout(ctx).apply { background = Ui.round(ctx, 16f, p.surface2, p.line, 1f) }
+        val box = FrameLayout(ctx).apply { background = Glass.drawable(ctx, 16f, p, level = 1) }
         box.addView(Ui.image(ctx, item.iconRes, p.text, 22), FrameLayout.LayoutParams(Ui.dp(ctx, 22), Ui.dp(ctx, 22), Gravity.CENTER))
         tile.addView(box, LinearLayout.LayoutParams(Ui.dp(ctx, 46), Ui.dp(ctx, 46)))
         val label = Ui.text(ctx, item.title, 10.5f, p.text2, "medium")
@@ -263,8 +263,8 @@ object MenuActions {
                     activity,
                     "User agent",
                     listOf(
-                        "Mobile (Android)" to "Default mobile browser identity",
-                        "Desktop site" to "Request desktop layouts",
+                        "Mobile (Android)" to "Uses your UA preset from Settings → AI & Developer Tools",
+                        "Desktop site" to "Request desktop layouts (Windows Chrome UA)",
                         "iPhone" to "Safari mobile identity"
                     ),
                     selectedIndex = tab.uaMode
@@ -286,10 +286,7 @@ object MenuActions {
 
             "downloads" -> FeatureSheets.showDownloads(activity)
 
-            "incognito" -> {
-                activity.createTab(incognito = true, activate = true)
-                Sheets.toast(activity, "Incognito tab — pages are not saved to history")
-            }
+            "incognito" -> activity.openIncognitoWithAuth()
 
             "find_in_page" -> activity.openFindBar()
 

@@ -25,10 +25,15 @@ import com.manikantlab.openweb.data.SavedPage
 import com.manikantlab.openweb.data.Security
 import com.manikantlab.openweb.data.Sniffer
 import com.manikantlab.openweb.data.TrackerStats
+import com.manikantlab.openweb.data.UserScript
+import com.manikantlab.openweb.data.TabViewMode
 import com.manikantlab.openweb.addCurrentBookmark
+import com.manikantlab.openweb.copyToClipboard
 import com.manikantlab.openweb.deleteDownloadRecord
 import com.manikantlab.openweb.editShortcutDialog
 import com.manikantlab.openweb.exportDownloadRecord
+import com.manikantlab.openweb.exportDownloadToPublic
+import com.manikantlab.openweb.shareDownloadRecord
 import com.manikantlab.openweb.openDownloadRecord
 import com.manikantlab.openweb.saveCurrentPage
 import com.manikantlab.openweb.ui.widgets.AddNewTabView
@@ -189,26 +194,44 @@ object LibrarySheets {
         ) { content, d ->
             ref = d
             val items = prefs.downloads()
-            val info = Ui.text(ctx, "Sandboxed in ${Downloads.displayLocation()} · only HTTPS · tap to open, hold for more", 12f, p.hint, "medium")
+            val info = Ui.text(ctx, "Sandboxed in ${Downloads.displayLocation()} · only HTTPS · SHA-256 on completion · tap for SHA / pause / resume / share / export", 12f, p.hint, "medium")
             info.setLineSpacing(Ui.dp(ctx, 2).toFloat(), 1f)
             info.setPadding(Ui.dp(ctx, 6), Ui.dp(ctx, 0), Ui.dp(ctx, 6), Ui.dp(ctx, 10))
             content.addView(info)
             if (items.isEmpty()) {
                 content.addView(
-                    Sheets.emptyState(ctx, R.drawable.ic_download, "No downloads yet", "Files you download are inspected, sandboxed and listed here. Executable file types are refused."),
+                    Sheets.emptyState(ctx, R.drawable.ic_download, "No downloads yet", "Files you download are inspected, sandboxed and listed here. Executable and double-extension files are refused."),
                     LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
                 )
                 return@show
             }
             items.forEachIndexed { index, rec ->
+                val st = activity.downloadProgress[rec.id]
+                val job = Downloads.jobOf(rec.id)
+                val running = job != null && st != null && (st.state == Downloads.STATE_RUNNING || st.state == Downloads.STATE_PAUSED)
                 val btn = DownloadButtonView(ctx)
-                btn.setState(DownloadButtonView.State.OPEN, 100, animate = false)
-                btn.contentDescription = "Open ${rec.name}"
-                btn.setOnClickListener { d.dismiss(); Handler(Looper.getMainLooper()).postDelayed({ activity.openDownloadRecord(rec) }, 140L) }
-                val sub = Ui.hostOf(rec.url) + " · " + Ui.formatTime(rec.time)
+                if (running) {
+                    btn.setState(DownloadButtonView.State.PROGRESS, st?.progress ?: 0, animate = false)
+                    btn.contentDescription = "Download in progress"
+                    btn.setOnClickListener {
+                        d.dismiss()
+                        Handler(Looper.getMainLooper()).postDelayed({ showDownloadOptions(activity, rec) }, 150L)
+                    }
+                } else {
+                    btn.setState(DownloadButtonView.State.OPEN, 100, animate = false)
+                    btn.contentDescription = "Open ${rec.name}"
+                    btn.setOnClickListener { d.dismiss(); Handler(Looper.getMainLooper()).postDelayed({ activity.openDownloadRecord(rec) }, 140L) }
+                }
+                val sub = when {
+                    running && st?.state == Downloads.STATE_PAUSED -> "Paused · ${st.progress}% · tap for resume / cancel"
+                    running -> "Downloading · ${st?.progress ?: 0}% · tap to pause or cancel"
+                    else -> Ui.hostOf(rec.url) + " · " + Ui.formatTime(rec.time) + (if (rec.size > 0) " · " + Ui.formatBytes(rec.size) else "")
+                }
                 val row = Sheets.row(ctx, rec.name, sub, R.drawable.ic_download, btn) {
                     d.dismiss()
-                    Handler(Looper.getMainLooper()).postDelayed({ activity.openDownloadRecord(rec) }, 140L)
+                    Handler(Looper.getMainLooper()).postDelayed({
+                        if (running) showDownloadOptions(activity, rec) else activity.openDownloadRecord(rec)
+                    }, 140L)
                 }
                 row.setOnLongClickListener {
                     d.dismiss()
@@ -223,25 +246,100 @@ object LibrarySheets {
 
     fun showDownloadOptions(activity: MainActivity, record: DownloadRecord) {
         val ctx = activity
-        Sheets.show(ctx, record.name) { content, d ->
-            content.addView(Sheets.row(ctx, "Open", "Open with a system app via secure FileProvider URI", R.drawable.ic_external) {
-                d.dismiss()
-                Handler(Looper.getMainLooper()).postDelayed({ activity.openDownloadRecord(record) }, 140L)
-            })
-            content.addView(Sheets.divider(ctx))
-            content.addView(Sheets.row(ctx, "Export to /sdcard/Download", "Copy a verified duplicate out of the sandbox (Android 10+)", R.drawable.ic_export) {
-                d.dismiss()
-                Handler(Looper.getMainLooper()).postDelayed({ activity.exportDownloadRecord(record) }, 140L)
-            })
-            content.addView(Sheets.divider(ctx))
-            content.addView(Sheets.row(ctx, "Delete file", "Remove from sandbox and download history", R.drawable.ic_minus, danger = true) {
-                d.dismiss()
-                Handler(Looper.getMainLooper()).postDelayed({
-                    activity.deleteDownloadRecord(record)
-                    showDownloads(activity)
-                }, 160L)
-            })
+        val p = PaletteManager.current(ctx)
+        var ref: BottomSheetDialog? = null
+        val dialog = Sheets.show(ctx, record.name) { content, d ->
+            ref = d
+            val job = Downloads.jobOf(record.id)
+            val st = activity.downloadProgress[record.id]
+            val active = job != null && (job.state == Downloads.STATE_RUNNING || job.state == Downloads.STATE_PAUSED)
+
+            val meta = Ui.monoText(
+                ctx,
+                "${Ui.hostOf(record.url)}\n${if (record.size > 0) Ui.formatBytes(record.size) + " · " else ""}${Ui.formatTime(record.time)}",
+                11.5f, p.text2
+            )
+            meta.setLineSpacing(Ui.dp(ctx, 2).toFloat(), 1f)
+            meta.setPadding(Ui.dp(ctx, 10), Ui.dp(ctx, 8), Ui.dp(ctx, 10), Ui.dp(ctx, 8))
+            meta.background = Glass.drawable(ctx, 14f, p, level = 1)
+            Controls.addRow(ctx, content, meta, 4)
+
+            if (record.sha256.isNotBlank()) {
+                val sha = Ui.monoText(ctx, "SHA-256\n${record.sha256}", 11f, p.text)
+                sha.setLineSpacing(Ui.dp(ctx, 2).toFloat(), 1f)
+                sha.setTextIsSelectable(true)
+                sha.setPadding(Ui.dp(ctx, 10), Ui.dp(ctx, 8), Ui.dp(ctx, 10), Ui.dp(ctx, 8))
+                sha.background = Glass.drawable(ctx, 14f, p, level = 1)
+                Controls.addRow(ctx, content, sha, 8)
+            } else {
+                val shaNote = Ui.text(ctx, if (active) "SHA-256 is computed when the download completes." else "No SHA-256 recorded for this older download.", 11.5f, p.hint, "medium")
+                Controls.addRow(ctx, content, shaNote, 8)
+            }
+
+            fun action(title: String, sub: String, icon: Int, danger: Boolean = false, run: () -> Unit) {
+                content.addView(Sheets.row(ctx, title, sub, icon, if (danger) null else Sheets.chevron(ctx), danger = danger) {
+                    d.dismiss()
+                    Handler(Looper.getMainLooper()).postDelayed(run, 140L)
+                })
+                content.addView(Sheets.divider(ctx))
+            }
+
+            if (active) {
+                val paused = job?.state == Downloads.STATE_PAUSED
+                action(
+                    if (paused) "Resume download" else "Pause download",
+                    if (paused) "Continue from ${st?.progress ?: 0}%" else "Pause at ${st?.progress ?: 0}% · resume from the Manager",
+                    if (paused) R.drawable.ic_reload else R.drawable.ic_download
+                ) {
+                    if (paused) {
+                        if (Downloads.resume(record.id)) {
+                            activity.downloadProgress[record.id] = MainActivity.DownloadUiState(st?.progress ?: 0, Downloads.STATE_RUNNING, null)
+                            Sheets.toast(ctx, "Download resumed")
+                        }
+                    } else {
+                        if (Downloads.pause(record.id)) {
+                            activity.downloadProgress[record.id] = MainActivity.DownloadUiState(st?.progress ?: 0, Downloads.STATE_PAUSED, "Paused")
+                            Sheets.toast(ctx, "Download paused")
+                        }
+                    }
+                    showDownloadOptions(activity, record)
+                }
+                action("Cancel download", "Stop and delete the partial sandboxed file", R.drawable.ic_close, danger = true) {
+                    Sheets.confirmDialog(ctx, "Cancel download?", "The partial file and its download record will be deleted.", positiveLabel = "Cancel download", negativeLabel = "Keep", danger = true) {
+                        Downloads.cancel(ctx, record.id)
+                        activity.downloadProgress.remove(record.id)
+                        Sheets.toast(ctx, "Download cancelled")
+                        showDownloads(activity)
+                    }
+                }
+            } else {
+                action("Open", "Open with a system app via secure FileProvider URI" + (if (Downloads.isExecutableName(record.name)) " · confirmation required" else ""), R.drawable.ic_external) {
+                    activity.openDownloadRecord(record)
+                }
+            }
+
+            action("Share file", "Send a copy through Android's share sheet (grants temporary read access)", R.drawable.ic_share) {
+                activity.shareDownloadRecord(record)
+            }
+            action("Export with system picker", "Choose any destination folder through the Storage Access Framework", R.drawable.ic_export) {
+                activity.exportDownloadRecord(record)
+            }
+            action("Export to /sdcard/Download/OpenWeb", "Copy a verified duplicate out of the sandbox (Android 10+)", R.drawable.ic_download) {
+                activity.exportDownloadToPublic(record)
+            }
+            if (record.sha256.isNotBlank()) {
+                action("Copy SHA-256", "Copy the on-device hash to the clipboard", R.drawable.ic_source) {
+                    activity.copyToClipboard(record.sha256)
+                    Sheets.toast(ctx, "SHA-256 copied")
+                }
+            }
+            action("Delete file", "Remove from sandbox and download history", R.drawable.ic_minus, danger = true) {
+                activity.deleteDownloadRecord(record)
+                showDownloads(activity)
+            }
         }
+        activity.menuDialog = dialog
+        dialog.setOnDismissListener { if (activity.menuDialog === dialog) activity.menuDialog = null }
     }
 
     // ------------------------------------------------------------------ saved pages
@@ -559,6 +657,7 @@ object LibrarySheets {
             "JavaScript runs locally on HTTPS pages you open. Keep scripts small and only paste code you trust.",
             listOf(
                 Sheets.FieldSpec("Name", existing?.name.orEmpty(), "e.g. Hide sticky headers"),
+                Sheets.FieldSpec("Domain (optional)", existing?.domain.orEmpty(), "example.com · empty = all HTTPS pages"),
                 Sheets.FieldSpec(
                     "JavaScript", existing?.code.orEmpty(), "document.querySelectorAll(...)",
                     android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE or android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
@@ -567,16 +666,18 @@ object LibrarySheets {
             positiveLabel = "Save script"
         ) { values ->
             val name = values[0].trim()
-            val code = values[1].trim()
+            val domain = values[1].trim().lowercase().removePrefix("https://").removePrefix("http://").substringBefore('/').take(120)
+            val code = values[2].trim()
             if (name.isEmpty()) return@formDialog "Name is required"
             if (code.isEmpty()) return@formDialog "Script code is required"
+            if (domain.any { it.isWhitespace() }) return@formDialog "Domain cannot contain spaces"
             if (code.length > 200_000) return@formDialog "Script is too large (200 KB limit)"
             val list = prefs.scripts().toMutableList()
             if (existing == null) {
-                list.add(com.manikantlab.openweb.data.UserScript(Prefs.makeId("js"), name.take(60), code, true))
+                list.add(UserScript(Prefs.makeId("js"), name.take(60), code, true, domain))
             } else {
                 val idx = list.indexOfFirst { it.id == existing.id }
-                if (idx >= 0) list[idx] = existing.copy(name = name.take(60), code = code)
+                if (idx >= 0) list[idx] = existing.copy(name = name.take(60), code = code, domain = domain)
             }
             prefs.saveScripts(list)
             activity.activeTab?.takeIf { !it.home }?.let { tab ->
@@ -607,7 +708,7 @@ object LibrarySheets {
             ref = d
             val note = Ui.text(
                 ctx,
-                "User scripts run after every page load. Tap to edit, hold to delete. Disabled scripts never run.",
+                "User scripts are installed at document-start and run after page load for matching domains only. Empty domain = every HTTPS page. Tap to edit, hold to delete.",
                 12.5f, p.text2, "medium"
             )
             note.setLineSpacing(Ui.dp(ctx, 2).toFloat(), 1f)
@@ -642,10 +743,11 @@ object LibrarySheets {
                         Sheets.toast(ctx, if (next) "Script enabled · applies on next page load" else "Script disabled")
                     }
                 }
-                val codePreview = script.code.replace(Regex("\\s+"), " ").take(58)
+                val codePreview = script.code.replace(Regex("\\s+"), " ").take(46)
+                val scope = script.domain.ifBlank { "all HTTPS sites" }
                 val row = Sheets.row(
                     ctx, script.name,
-                    (if (script.enabled) "Enabled · " else "Off · ") + codePreview,
+                    (if (script.enabled) "On · " else "Off · ") + scope + " · " + codePreview,
                     R.drawable.ic_code, toggle
                 ) {
                     d.dismiss()
@@ -679,10 +781,27 @@ object LibrarySheets {
         val dialog = Sheets.show(ctx, "Tabs") { content, d ->
             val incognitoCount = activity.tabs.count { it.incognito }
 
+            // Live tracker pill
+            val pill = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(Ui.dp(ctx, 12), Ui.dp(ctx, 7), Ui.dp(ctx, 12), Ui.dp(ctx, 7))
+                background = Glass.drawable(ctx, 16f, p, level = 1)
+            }
+            pill.addView(Ui.image(ctx, R.drawable.ic_shield, p.text2, 14), LinearLayout.LayoutParams(Ui.dp(ctx, 14), Ui.dp(ctx, 14)))
+            val pillText = Ui.text(ctx, "${TrackerStats.sessionCount} trackers blocked this session", 11.5f, p.text2, "semibold")
+            pill.addView(pillText, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                marginStart = Ui.dp(ctx, 7)
+            })
+            content.addView(pill, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = Ui.dp(ctx, 2)
+                bottomMargin = Ui.dp(ctx, 8)
+            })
+
             val actions = LinearLayout(ctx).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(Ui.dp(ctx, 4), Ui.dp(ctx, 2), Ui.dp(ctx, 4), Ui.dp(ctx, 10))
+                setPadding(Ui.dp(ctx, 4), Ui.dp(ctx, 2), Ui.dp(ctx, 4), Ui.dp(ctx, 8))
             }
             // Add New Tab micro-interaction: diagonal wipe + rotating "+" (Uiverse: angry-dragonfly-77, MIT).
             val add = AddNewTabView(ctx)
@@ -693,16 +812,21 @@ object LibrarySheets {
             actions.addView(add, LinearLayout.LayoutParams(Ui.dp(ctx, 44), Ui.dp(ctx, 44)))
             val countCol = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
             countCol.addView(Ui.text(ctx, "${activity.tabs.size} tab${if (activity.tabs.size == 1) "" else "s"}", 14.5f, p.text, "semibold"))
-            countCol.addView(Ui.text(ctx, if (incognitoCount > 0) "$incognitoCount incognito · not saved" else "Normal tabs · restore setting applies", 11.5f, p.text2, "medium"))
+            countCol.addView(Ui.text(ctx, if (incognitoCount > 0) "$incognitoCount incognito · not saved · FLAG_SECURE" else "Long-press a tab to pin, group or close it", 11.5f, p.text2, "medium"))
             actions.addView(countCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
                 marginStart = Ui.dp(ctx, 10)
             })
-            val layoutBtn = Ui.iconButton(
-                ctx, if (prefs.tabViewGrid) R.drawable.ic_list else R.drawable.ic_grid, p.text, 40, 20, Ui.selectableBg(ctx, true), 10
-            )
-            layoutBtn.contentDescription = if (prefs.tabViewGrid) "Switch to list view" else "Switch to grid view"
+            val modeNames = listOf("Grid", "List", "Cards")
+            val modeIcon = when (prefs.tabViewMode) {
+                TabViewMode.LIST -> R.drawable.ic_list
+                TabViewMode.CARDS -> R.drawable.ic_tabs
+                else -> R.drawable.ic_grid
+            }
+            val layoutBtn = Ui.iconButton(ctx, modeIcon, p.text, 40, 20, Ui.selectableBg(ctx, true), 10)
+            layoutBtn.contentDescription = "Switch tab layout (${modeNames[prefs.tabViewMode]})"
             layoutBtn.setOnClickListener {
-                prefs.tabViewGrid = !prefs.tabViewGrid
+                prefs.tabViewMode = (prefs.tabViewMode + 1) % 3
+                Sheets.toast(ctx, "Tab layout: ${modeNames[prefs.tabViewMode]}")
                 reopen(activity, d) { showTabs(activity) }
             }
             actions.addView(layoutBtn, LinearLayout.LayoutParams(Ui.dp(ctx, 40), Ui.dp(ctx, 40)))
@@ -712,10 +836,7 @@ object LibrarySheets {
             incog.isClickable = true
             incog.setOnClickListener {
                 d.dismiss()
-                Handler(Looper.getMainLooper()).postDelayed({
-                    activity.createTab(incognito = true, activate = true)
-                    Sheets.toast(ctx, "Incognito tab opened · history and session restore are off")
-                }, 150L)
+                Handler(Looper.getMainLooper()).postDelayed({ activity.openIncognitoWithAuth() }, 150L)
             }
             actions.addView(incog, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
                 marginStart = Ui.dp(ctx, 6)
@@ -724,6 +845,7 @@ object LibrarySheets {
 
             val tabsNow = activity.tabs.toList()
             val activeIdx = activity.activeIndex
+            val mode = prefs.tabViewMode
 
             fun openTab(index: Int) {
                 d.dismiss()
@@ -736,15 +858,21 @@ object LibrarySheets {
                 Handler(Looper.getMainLooper()).postDelayed({ activity.closeTab(index, allowUndo = true) }, 190L)
             }
 
-            if (prefs.tabViewGrid) {
+            fun optionsFor(index: Int) {
+                val t = tabsNow.getOrNull(index) ?: return
+                d.dismiss()
+                Handler(Looper.getMainLooper()).postDelayed({ showTabOptions(activity, t) }, 160L)
+            }
+
+            if (mode == TabViewMode.GRID) {
                 var i = 0
                 while (i < tabsNow.size) {
                     val row = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
                     for (col in 0 until 2) {
                         if (i < tabsNow.size) {
                             val idx = i
-                            val card = tabCard(ctx, tabsNow[i], idx, idx == activeIdx, p, true, onOpen = { openTab(idx) }, onClose = { closeTabAt(idx) })
-                            row.addView(card, LinearLayout.LayoutParams(0, Ui.dp(ctx, 116), 1f).apply {
+                            val card = tabCard(ctx, tabsNow[i], idx, idx == activeIdx, p, TabViewMode.GRID, onOpen = { openTab(idx) }, onClose = { closeTabAt(idx) }, onLong = { optionsFor(idx) })
+                            row.addView(card, LinearLayout.LayoutParams(0, Ui.dp(ctx, 122), 1f).apply {
                                 if (col == 0) marginEnd = Ui.dp(ctx, 5) else marginStart = Ui.dp(ctx, 5)
                             })
                             i++
@@ -758,7 +886,7 @@ object LibrarySheets {
                 }
             } else {
                 tabsNow.forEachIndexed { idx, tab ->
-                    val card = tabCard(ctx, tab, idx, idx == activeIdx, p, false, { openTab(idx) }, { closeTabAt(idx) })
+                    val card = tabCard(ctx, tab, idx, idx == activeIdx, p, mode, { openTab(idx) }, { closeTabAt(idx) }, { optionsFor(idx) })
                     content.addView(card, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
                         topMargin = Ui.dp(ctx, 8)
                     })
@@ -786,29 +914,85 @@ object LibrarySheets {
         }
     }
 
+    private fun showTabOptions(activity: MainActivity, tab: MainActivity.BrowserTab) {
+        val ctx = activity
+        val p = PaletteManager.current(ctx)
+        val prefs = Prefs.get(ctx)
+        if (!activity.tabs.contains(tab)) return
+        Sheets.show(ctx, tab.title.ifBlank { if (tab.home) "New tab" else tab.host() }) { content, d ->
+            content.addView(Sheets.row(
+                ctx,
+                if (tab.pinned) "Unpin tab" else "Pin tab",
+                "Pinned tabs stay marked in the switcher and in saved sessions",
+                R.drawable.ic_star
+            ) {
+                tab.pinned = !tab.pinned
+                activity.saveSession(force = true)
+                Sheets.toast(ctx, if (tab.pinned) "Tab pinned" else "Tab unpinned")
+                reopen(activity, d) { showTabs(activity) }
+            })
+            content.addView(Sheets.divider(ctx))
+            content.addView(Sheets.row(
+                ctx, if (tab.group.isBlank()) "Add to tab group" else "Group: ${tab.group}",
+                "Organise tabs into named groups (saved with the session)", R.drawable.ic_tabs
+            ) {
+                d.dismiss()
+                Handler(Looper.getMainLooper()).postDelayed({
+                    Sheets.formDialog(
+                        activity, "Tab group", "Give this tab a group name. Leave blank to remove it from its group.",
+                        listOf(Sheets.FieldSpec("Group name", tab.group, "e.g. Research"))
+                    ) { values ->
+                        tab.group = values[0].trim().take(28)
+                        activity.saveSession(force = true)
+                        null
+                    }
+                }, 150L)
+            })
+            content.addView(Sheets.divider(ctx))
+            content.addView(Sheets.row(
+                ctx, "Close tab", "Close this tab (incognito tabs never show UNDO)", R.drawable.ic_close, danger = true
+            ) {
+                val idx = activity.tabs.indexOf(tab)
+                d.dismiss()
+                if (idx >= 0) Handler(Looper.getMainLooper()).postDelayed({ activity.closeTab(idx, allowUndo = true) }, 160L)
+            })
+            val meta = Ui.monoText(ctx, "${tab.host().ifBlank { "home" }}\n${tab.url.ifBlank { "about:blank" }}", 11f, p.hint)
+            meta.setLineSpacing(Ui.dp(ctx, 2).toFloat(), 1f)
+            Controls.addRow(ctx, content, meta, 12)
+        }
+    }
+
     private fun tabCard(
         ctx: Context,
         tab: MainActivity.BrowserTab,
         index: Int,
         active: Boolean,
         p: Palette,
-        grid: Boolean,
+        mode: Int,
         onOpen: () -> Unit,
-        onClose: () -> Unit
+        onClose: () -> Unit,
+        onLong: () -> Unit
     ): LinearLayout {
+        val vertical = mode != TabViewMode.LIST
         val card = LinearLayout(ctx).apply {
-            orientation = if (grid) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
-            gravity = if (grid) Gravity.TOP else Gravity.CENTER_VERTICAL
+            orientation = if (vertical) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
+            gravity = if (vertical) Gravity.TOP else Gravity.CENTER_VERTICAL
             setPadding(Ui.dp(ctx, 12), Ui.dp(ctx, 10), Ui.dp(ctx, 8), Ui.dp(ctx, 10))
-            background = Ui.round(ctx, 18f, if (active) p.surface2 else p.surface, if (active) p.accent else p.line, if (active) 1.6f else 1f)
+            background = Glass.drawable(ctx, 18f, p, level = if (active) 1 else 0)
             isClickable = true
-            background = android.graphics.drawable.RippleDrawable(
-                android.content.res.ColorStateList.valueOf(if (p.isLight) 0x1F000000 else 0x33FFFFFF),
-                background, null
-            )
+            isLongClickable = true
             setOnClickListener { onOpen() }
+            setOnLongClickListener { onLong(); true }
         }
-        if (!grid) {
+        if (active) {
+            val outline = android.graphics.drawable.GradientDrawable()
+            outline.shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+            outline.cornerRadius = Ui.dp(ctx, 18).toFloat()
+            outline.setColor(android.graphics.Color.TRANSPARENT)
+            outline.setStroke(Ui.dp(ctx, 1.4f).coerceAtLeast(1), p.accent)
+            card.foreground = outline
+        }
+        if (!vertical) {
             val badge = TextView(ctx).apply {
                 text = (index + 1).toString()
                 textSize = 13f
@@ -821,7 +1005,7 @@ object LibrarySheets {
             card.addView(badge, LinearLayout.LayoutParams(Ui.dp(ctx, 36), Ui.dp(ctx, 36)))
         }
         val col = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
-        if (grid) {
+        if (vertical) {
             val topRow = LinearLayout(ctx).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -836,8 +1020,16 @@ object LibrarySheets {
                 background = Ui.round(ctx, 8f, if (active) p.accent else p.surface2, if (active) null else p.line, 1f)
             }
             topRow.addView(num, LinearLayout.LayoutParams(Ui.dp(ctx, 24), Ui.dp(ctx, 24)))
-            val flag = Ui.text(ctx, if (tab.incognito) "INCOGNITO" else if (active) "ACTIVE" else "", 9.5f, if (tab.incognito) p.text else p.hint, "bold")
-            flag.letterSpacing = 0.08f
+            val labels = buildList {
+                if (tab.incognito) add("INCOGNITO")
+                if (tab.pinned) add("PINNED")
+                if (tab.group.isNotBlank()) add(tab.group.uppercase(Locale.getDefault()))
+                if (active) add("ACTIVE")
+            }.joinToString(" · ")
+            val flag = Ui.text(ctx, labels, 9.5f, if (tab.incognito) p.text else p.hint, "bold")
+            flag.letterSpacing = 0.06f
+            flag.isSingleLine = true
+            flag.ellipsize = TextUtils.TruncateAt.END
             topRow.addView(flag, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
                 marginStart = Ui.dp(ctx, 6)
             })
@@ -858,11 +1050,16 @@ object LibrarySheets {
             })
             card.addView(col, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
         } else {
+            val labels = buildList {
+                if (tab.incognito) add("Incognito")
+                if (tab.pinned) add("Pinned")
+                if (tab.group.isNotBlank()) add(tab.group)
+            }.joinToString(" · ")
             col.addView(Ui.text(ctx, tab.title.ifBlank { if (tab.home) "New tab" else tab.host() }, 14.5f, p.text, "semibold").apply {
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
             }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
-            val meta = Ui.text(ctx, (if (tab.incognito) "Incognito · " else "") + (if (tab.home) "Home surface" else tab.host()), 12f, p.text2, "medium")
+            val meta = Ui.text(ctx, (if (labels.isNotEmpty()) "$labels · " else "") + (if (tab.home) "Home surface" else tab.host()), 12f, p.text2, "medium")
             meta.isSingleLine = true
             meta.ellipsize = TextUtils.TruncateAt.END
             col.addView(meta, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {

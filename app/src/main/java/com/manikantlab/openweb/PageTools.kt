@@ -132,11 +132,19 @@ try {
   var title = document.title || '';
   var clone = document.body ? document.body.cloneNode(true) : null;
   if (!clone) return '';
+  var imgs = [];
+  clone.querySelectorAll('img').forEach(function(im){
+    try {
+      var s = im.currentSrc || im.src || '';
+      if (s && /^https?:\/\//i.test(s)) imgs.push({src: s, alt: im.alt || ''});
+    } catch(e) {}
+    im.remove();
+  });
   var rm = 'script,style,noscript,svg,canvas,iframe,nav,header,footer,aside,form,button,input,select,textarea,video,audio,[role="navigation"],[role="banner"],[role="contentinfo"]';
   clone.querySelectorAll(rm).forEach(function(e){ e.remove(); });
   var text = (clone.innerText || clone.textContent || '').replace(/\r/g,'').replace(/[ \t]+\n/g,'\n').replace(/\n{3,}/g,'\n\n').trim();
   if (text.length > 120000) text = text.slice(0,120000);
-  return JSON.stringify({title: title, text: text});
+  return JSON.stringify({title: title, text: text, imgs: imgs.slice(0, 24)});
 } catch(e) { return ''; }
 })()"""
 
@@ -155,20 +163,57 @@ internal fun MainActivity.readerMode() {
             Sheets.toast(this, "Not enough readable text found on this page")
             return@evaluateJavascript
         }
-        val local = LocalPages.store(buildReaderPage(title, Security.hostOf(tab.url), text))
+        val images = mutableListOf<Pair<String, String>>()
+        val arr = obj?.optJSONArray("imgs")
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val src = o.optString("src")
+                if (src.startsWith("https://", true)) images.add(src to o.optString("alt"))
+            }
+        }
+        val local = LocalPages.store(
+            buildReaderPage(
+                title, Security.hostOf(tab.url), text,
+                if (prefs.readerShowImages) images else emptyList(),
+                prefs.readerLineHeight / 100f
+            )
+        )
         openReaderInTab(tab, local)
         Sheets.toast(this, "Reader mode on · tap Back to return")
     }
 }
 
-private fun buildReaderPage(title: String, host: String, text: String): String {
+private fun buildReaderPage(
+    title: String,
+    host: String,
+    text: String,
+    images: List<Pair<String, String>>,
+    lineHeight: Float
+): String {
     val words = text.split(Regex("\\s+")).count { it.isNotBlank() }
     val minutes = (words / 220).coerceAtLeast(1)
     val paragraphs = text.split(Regex("\\n+"))
         .map { it.trim() }
         .filter { it.isNotEmpty() }
         .take(400)
-        .joinToString("") { "<p>${Security.escapeHtml(it)}</p>" }
+    val lh = String.format(Locale.US, "%.2f", lineHeight.coerceIn(1.2f, 2.4f))
+    val body = StringBuilder()
+    val remaining = images.toMutableList()
+    paragraphs.forEachIndexed { index, para ->
+        body.append("<p>").append(Security.escapeHtml(para)).append("</p>")
+        if ((index == 0 || index % 3 == 2) && remaining.isNotEmpty()) {
+            val (src, alt) = remaining.removeAt(0)
+            val escSrc = Security.escapeHtml(src)
+            body.append("<figure><img loading=\"lazy\" referrerpolicy=\"no-referrer\" src=\"").append(escSrc)
+                .append("\" alt=\"").append(Security.escapeHtml(alt)).append("\"></figure>")
+        }
+    }
+    remaining.forEach { (src, alt) ->
+        val escSrc = Security.escapeHtml(src)
+        body.append("<figure><img loading=\"lazy\" referrerpolicy=\"no-referrer\" src=\"").append(escSrc)
+            .append("\" alt=\"").append(Security.escapeHtml(alt)).append("\"></figure>")
+    }
     return """<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${Security.escapeHtml(title)}</title><style>
@@ -179,16 +224,18 @@ main{max-width:720px;margin:0 auto;padding:30px 22px 64px}
 .kicker{font-size:11px;font-weight:700;letter-spacing:.12em;text-transform:uppercase;color:#666}
 h1{font-size:28px;line-height:1.2;letter-spacing:-.02em;margin:12px 0 8px}
 .meta{font-size:12.5px;color:#666;margin-bottom:26px}
-p{font-size:17px;line-height:1.72;margin:0 0 18px;color:#1a1a1a}
+p{font-size:17px;line-height:$lh;margin:0 0 18px;color:#1a1a1a}
+figure{margin:0 0 20px}
+img{display:block;max-width:100%;height:auto;border-radius:12px;background:#f2f2f2}
 hr{border:0;border-top:1px solid #e4e4e4;margin:0 0 24px}
 @media (prefers-color-scheme:dark){
-body{background:#0d0d0d;color:#f5f5f5}.kicker,.meta{color:#a0a0a0}p{color:#e8e8e8}hr{border-color:#2a2a2a}
+body{background:#0d0d0d;color:#f5f5f5}.kicker,.meta{color:#a0a0a0}p{color:#e8e8e8}hr{border-color:#2a2a2a}img{background:#1a1a1a}
 }
 </style></head><body><main>
 <div class="kicker">Open Web · Reader mode</div>
 <h1>${Security.escapeHtml(title)}</h1>
 <div class="meta">${Security.escapeHtml(host)} · $minutes min read</div>
-<hr>$paragraphs
+<hr>$body
 </main></body></html>"""
 }
 

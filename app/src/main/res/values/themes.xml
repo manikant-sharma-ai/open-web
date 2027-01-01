@@ -16,7 +16,8 @@
         <item name="colorOnSurfaceVariant">@color/ink_2</item>
         <item name="colorOutline">@color/ink</item>
         <item name="colorOutlineVariant">@color/line</item>
-        <item name="colorError">@color/danger</item>
+        <!-- Monochrome: error states use ink, never a colour accent. -->
+        <item name="colorError">@color/ink</item>
         <item name="colorOnError">@color/bg</item>
         <item name="android:colorBackground">@color/bg</item>
         <item name="android:windowBackground">@color/bg</item>
@@ -28,6 +29,26 @@
         <item name="android:textColorHint">@color/ink_3</item>
         <item name="android:fontFamily">@font/jakarta_regular</item>
         <item name="android:windowLayoutInDisplayCutoutMode" tools:targetApi="p">shortEdges</item>
+        <item name="bottomSheetDialogTheme">@style/OpenWebBottomSheet</item>
+        <item name="android:windowContentTransitions">false</item>
+    </style>
+
+    <style name="OpenWebBottomSheet" parent="Theme.Material3.DayNight.BottomSheetDialog">
+        <item name="bottomSheetStyle">@style/OpenWebBottomSheetStyle</item>
+        <item name="android:windowIsFloating">false</item>
+        <item name="android:windowSoftInputMode">adjustResize</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="colorPrimary">@color/ink</item>
+        <item name="colorOnPrimary">@color/bg</item>
+        <item name="colorSurface">@color/surface</item>
+        <item name="colorOnSurface">@color/ink</item>
+    </style>
+
+    <style name="OpenWebBottomSheetStyle" parent="Widget.Material3.BottomSheet.Modal">
+        <item name="android:background">@android:color/transparent</item>
+        <item name="backgroundTint">@android:color/transparent</item>
     </style>
 
 </resources>

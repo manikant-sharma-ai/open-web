@@ -1,5 +1,21 @@
 package com.manikantlab.openweb.ui.widgets
 
+/*
+ * Uiverse.io component: andrew-demchenk0/honest-stingray-90
+ * https://uiverse.io/andrew-demchenk0/honest-stingray-90
+ * MIT License — Copyright (c) Uiverse.io / andrew-demchenk0
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy of this software
+ * and associated documentation files (the "Software"), to deal in the Software without
+ * restriction, including without limitation the rights to use, copy, modify, merge, publish,
+ * distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the
+ * Software is furnished to do so, subject to the following conditions: The above copyright
+ * notice and this permission notice shall be included in all copies or substantial portions of
+ * the Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND.
+ *
+ * Re-implemented natively in Kotlin for Open Web (Black & White + Liquid Glass).
+ */
+
 import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Canvas
@@ -12,12 +28,6 @@ import com.manikantlab.openweb.ui.PaletteManager
 import kotlin.math.cos
 import kotlin.math.sin
 
-/**
- * Dark mode switch: pill toggle with a sun / moon knob that rotates while sliding.
- *
- * Micro-interaction adapted from Uiverse.io concept "honest-stingray-90" by andrew-demchenk0 (MIT License).
- * Re-implemented natively in Kotlin Canvas.
- */
 class DarkModeSwitchView @JvmOverloads constructor(
     context: Context,
     attrs: AttributeSet? = null,

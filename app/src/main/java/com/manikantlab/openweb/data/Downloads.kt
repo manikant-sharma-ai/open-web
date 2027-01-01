@@ -14,7 +14,9 @@ import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Hardened, on-device download manager.
@@ -22,11 +24,13 @@ import java.util.Locale
  * Sandboxing rules (never configurable from UI):
  *  - only https:// download URLs are accepted (http is upgraded first, never downgraded);
  *  - redirects are followed manually and must stay on https;
- *  - filenames are sanitized, cannot contain path separators / traversal, and dangerous
- *    executable extensions are refused;
+ *  - filenames are sanitized, cannot contain path separators / traversal, double-extension
+ *    spoofing is refused, and dangerous executable extensions are refused;
  *  - bytes are written inside the app-scoped external Download directory and only the final
  *    verified file is exposed through the FileProvider;
  *  - nothing is ever handed to an external download manager.
+ *
+ * Every completed file is hashed with SHA-256 on-device and can be paused, resumed or cancelled.
  */
 object Downloads {
     const val MAX_BYTES: Long = 512L * 1024L * 1024L
@@ -79,18 +83,39 @@ object Downloads {
 
     fun isBlockedExtension(name: String): Boolean = extensionOf(name) in BLOCKED_EXT
 
-    /** Returns a safe local filename or null when the suggested name is inherently dangerous. */
+    /** True for executable / installer / script file types that can run code. */
+    fun isExecutableName(name: String): Boolean {
+        val ext = extensionOf(name)
+        return ext in BLOCKED_EXT || ext in setOf("dmg", "appimage", "lnk", "reg", "cpl", "hta", "wsf", "wsh")
+    }
+
+    /**
+     * Returns a safe local filename or null when the suggested name is inherently dangerous.
+     * Rejects traversal (`..`), hidden leading segments, control characters, path separators and
+     * double-extension spoofs such as `invoice.pdf.apk` or `photo.apk.html`.
+     */
     fun sanitizeFilename(suggested: String?, fallbackUrl: String): String? {
-        var name = (suggested ?: "").substringAfterLast('/').substringAfterLast('\\')
+        val raw = suggested ?: ""
+        if (raw.contains("..")) return null
+        var name = raw.substringAfterLast('/').substringAfterLast('\\')
         name = name.replace(Regex("[\\u0000-\\u001F\\u007F]"), "")
         name = name.replace(Regex("[^A-Za-z0-9._ ()\\-]"), "_").trim().trim('.')
         if (name.isEmpty()) name = URLUtil.guessFileName(fallbackUrl, null, null)
+        if (name.contains("..")) return null
         name = name.replace(Regex("[^A-Za-z0-9._ ()\\-]"), "_").trim().trim('.')
         if (name.isEmpty()) name = "download"
         if (name.length > 96) {
             val ext = name.substringAfterLast('.', "")
             val stem = name.substringBeforeLast('.', name).take(80)
             name = if (ext.isNotEmpty() && ext.length <= 10) "$stem.$ext" else name.take(96)
+        }
+        if (name.contains("..")) return null
+        val segments = name.split('.')
+        if (segments.size > 2) {
+            // Double-extension spoof: any intermediate segment that looks executable is refused.
+            for (i in 1 until segments.size - 1) {
+                if (segments[i].lowercase(Locale.US) in BLOCKED_EXT) return null
+            }
         }
         if (isBlockedExtension(name)) return null
         return name
@@ -124,6 +149,73 @@ object Downloads {
         return Security.httpsUpgrade(s)
     }
 
+    // ------------------------------------------------------------------ active job tracking
+
+    class Job internal constructor(
+        val id: Long,
+        val url: String,
+        val name: String,
+        val part: File,
+        val target: File,
+        @Volatile var record: DownloadRecord
+    ) {
+        @Volatile var paused: Boolean = false
+        @Volatile var canceled: Boolean = false
+        @Volatile var conn: HttpURLConnection? = null
+        @Volatile var progress: Int = 0
+        @Volatile var state: Int = STATE_RUNNING
+        @Volatile var message: String? = null
+        @Volatile var listener: ((DownloadRecord, Int, Int, String?) -> Unit)? = null
+    }
+
+    private val jobs = ConcurrentHashMap<Long, Job>()
+
+    fun jobOf(id: Long): Job? = jobs[id]
+    fun activeJobs(): List<Job> = jobs.values.toList()
+
+    fun pause(id: Long): Boolean {
+        val job = jobs[id] ?: return false
+        if (job.state == STATE_PAUSED || job.state == STATE_DONE || job.state == STATE_CANCELLED) return false
+        job.paused = true
+        job.state = STATE_PAUSED
+        job.message = "Paused"
+        job.listener?.invoke(job.record, job.progress, STATE_PAUSED, "Paused")
+        return true
+    }
+
+    fun resume(id: Long): Boolean {
+        val job = jobs[id] ?: return false
+        if (job.state != STATE_PAUSED) return false
+        job.paused = false
+        job.state = STATE_RUNNING
+        job.message = null
+        job.listener?.invoke(job.record, job.progress, STATE_RUNNING, "Resuming…")
+        return true
+    }
+
+    fun cancel(context: Context, id: Long): Boolean {
+        val job = jobs[id]
+        if (job != null) {
+            job.canceled = true
+            runCatching { job.conn?.disconnect() }
+        }
+        val record = Prefs.get(context).downloads().firstOrNull { it.id == id }
+        record?.let { r ->
+            runCatching { File(dir(context), r.name).delete() }
+            runCatching { File(dir(context), r.name + ".part").delete() }
+            Prefs.get(context).removeDownload(id)
+        }
+        job?.let { j ->
+            j.canceled = true
+            runCatching { j.part.delete() }
+            j.listener?.invoke(j.record, 0, STATE_CANCELLED, "Cancelled")
+        }
+        jobs.remove(id)
+        return job != null || record != null
+    }
+
+    // ------------------------------------------------------------------ start / engine
+
     fun start(
         context: Context,
         rawUrl: String,
@@ -133,6 +225,7 @@ object Downloads {
         onUpdate: (record: DownloadRecord, progress: Int, state: Int, message: String?) -> Unit
     ): Boolean {
         val url = httpsOnly(rawUrl) ?: return false
+        if (Security.isPrivateUrl(url)) return false
         val baseName = sanitizeFilename(suggestedName, url) ?: return false
         val app = context.applicationContext
         val prefs = Prefs.get(app)
@@ -143,12 +236,20 @@ object Downloads {
         val record = DownloadRecord(id, target.name, url, id, mime)
         prefs.addDownload(record)
 
+        val part = File(dir, target.name + ".part")
+        val job = Job(id, url, target.name, part, target, record)
+        jobs[id] = job
         val main = Handler(Looper.getMainLooper())
-        Thread {
-            fun emit(progress: Int, state: Int, message: String?) {
-                main.post { onUpdate(record, progress, state, message) }
-            }
-            val part = File(dir, target.name + ".part")
+        job.listener = { rec, prog, st, msg -> main.post { onUpdate(rec, prog, st, msg) } }
+
+        fun emit(progress: Int, state: Int, message: String?) {
+            job.progress = progress
+            job.state = state
+            job.message = message
+            main.post { onUpdate(job.record, progress, state, message) }
+        }
+
+        val thread = Thread {
             var conn: HttpURLConnection? = null
             try {
                 emit(0, STATE_RUNNING, null)
@@ -156,6 +257,7 @@ object Downloads {
                 var redirects = 0
                 var response: HttpURLConnection
                 while (true) {
+                    if (job.canceled) throw IllegalStateException("Cancelled")
                     conn = (current.openConnection() as HttpURLConnection).apply {
                         connectTimeout = 20_000
                         readTimeout = 30_000
@@ -164,6 +266,7 @@ object Downloads {
                         setRequestProperty("User-Agent", Security.MOBILE_UA)
                         setRequestProperty("Accept-Encoding", "identity")
                     }
+                    job.conn = conn
                     val code = conn.responseCode
                     if (code in 300..399) {
                         val location = conn.getHeaderField("Location")
@@ -171,6 +274,7 @@ object Downloads {
                         if (location.isNullOrBlank() || redirects >= 5) throw IllegalStateException("Too many redirects")
                         val next = URL(current, location).toString()
                         if (!next.startsWith("https://", true)) throw IllegalStateException("Insecure redirect blocked")
+                        if (Security.isPrivateUrl(next)) throw IllegalStateException("Local network redirect blocked")
                         current = URL(next)
                         redirects++
                         continue
@@ -184,43 +288,61 @@ object Downloads {
                 val total = if (declared > 0) declared else contentLength
                 var written = 0L
                 var lastPercent = -1
+                val digest = MessageDigest.getInstance("SHA-256")
                 response.inputStream.use { input ->
                     FileOutputStream(part).use { out ->
                         val buf = ByteArray(32 * 1024)
                         while (true) {
+                            if (job.canceled) throw IllegalStateException("Cancelled")
+                            while (job.paused && !job.canceled) {
+                                runCatching { Thread.sleep(120) }
+                            }
+                            if (job.canceled) throw IllegalStateException("Cancelled")
                             val n = input.read(buf)
                             if (n < 0) break
                             written += n
                             if (written > MAX_BYTES) throw IllegalStateException("File exceeds 512 MB sandbox limit")
                             out.write(buf, 0, n)
+                            digest.update(buf, 0, n)
                             val pct = if (total > 0) ((written * 100) / total).toInt().coerceIn(0, 99) else -1
                             if (pct != lastPercent) {
                                 lastPercent = pct
-                                emit(pct, STATE_RUNNING, null)
+                                val show = if (pct >= 0) pct else 12
+                                emit(show, STATE_RUNNING, if (pct >= 0) null else "size unknown")
                             }
                         }
                         out.flush()
                     }
                 }
+                if (job.canceled) throw IllegalStateException("Cancelled")
                 if (part.length() == 0L) throw IllegalStateException("Empty file")
                 if (target.exists()) target.delete()
                 if (!part.renameTo(target)) throw IllegalStateException("Could not finalize sandboxed file")
+                val sha = digest.digest().joinToString("") { "%02x".format(it) }
+                val finalRecord = job.record.copy(sha256 = sha, size = written, mime = mime)
+                job.record = finalRecord
+                prefs.updateDownload(finalRecord)
                 emit(100, STATE_DONE, target.absolutePath)
             } catch (t: Throwable) {
                 runCatching { part.delete() }
                 runCatching { target.delete() }
-                prefs.removeDownload(record.id)
-                emit(0, STATE_FAILED, t.message ?: "Download failed")
+                if (!job.canceled) prefs.removeDownload(job.record.id)
+                emit(0, if (job.canceled) STATE_CANCELLED else STATE_FAILED, if (job.canceled) "Cancelled" else (t.message ?: "Download failed"))
             } finally {
                 runCatching { conn?.disconnect() }
+                jobs.remove(id)
             }
-        }.start()
+        }
+        thread.isDaemon = true
+        thread.start()
         return true
     }
 
     const val STATE_RUNNING = 0
     const val STATE_DONE = 1
     const val STATE_FAILED = 2
+    const val STATE_PAUSED = 3
+    const val STATE_CANCELLED = 4
 
     fun fileFor(context: Context, record: DownloadRecord): File? {
         val dir = dir(context)
@@ -229,6 +351,7 @@ object Downloads {
     }
 
     fun delete(context: Context, record: DownloadRecord) {
+        cancel(context, record.id)
         runCatching { fileFor(context, record)?.delete() }
         Prefs.get(context).removeDownload(record.id)
     }
@@ -252,5 +375,16 @@ object Downloads {
             resolver.update(uri, done, null, null)
             "/sdcard/Download/OpenWeb/${record.name}"
         }.getOrNull()
+    }
+
+    /** Streams a sandboxed file into a user-picked SAF destination URI. */
+    fun exportToUri(context: Context, record: DownloadRecord, uri: Uri): Boolean {
+        val file = fileFor(context, record) ?: return false
+        return runCatching {
+            context.contentResolver.openOutputStream(uri, "wt")?.use { out ->
+                file.inputStream().use { it.copyTo(out) }
+            } ?: error("No output stream")
+            true
+        }.getOrDefault(false)
     }
 }

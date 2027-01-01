@@ -7,12 +7,15 @@ import android.text.TextUtils
 import android.util.AttributeSet
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.inputmethod.EditorInfo
 import android.widget.EditText
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
 import com.manikantlab.openweb.R
+import com.manikantlab.openweb.data.Prefs
+import com.manikantlab.openweb.ui.Glass
 import com.manikantlab.openweb.ui.PaletteManager
 import com.manikantlab.openweb.ui.Ui
 
@@ -38,12 +41,19 @@ class AddressBarView @JvmOverloads constructor(
     var onGo: ((String) -> Unit)? = null
     var onReload: (() -> Unit)? = null
     var onFocusChanged: ((Boolean) -> Unit)? = null
+    /** Horizontal swipe on the pill: -1 = previous tab, +1 = next tab. */
+    var onSwipeTab: ((Int) -> Unit)? = null
+    private var touchDownX = 0f
+    private var touchDownY = 0f
+    private var swipeHandled = false
+    private var glassFocused = false
 
     init {
         orientation = HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
         setPadding(Ui.dp(context, 4), 0, Ui.dp(context, 4), 0)
-        setBackground(Ui.round(context, 24f, palette.surface2, palette.line, 1f))
+        elevation = Ui.dp(context, 4).toFloat()
+        applyGlassBackground(false)
 
         lead = ImageView(context)
         lead.setColorFilter(palette.text2, PorterDuff.Mode.SRC_IN)
@@ -71,7 +81,8 @@ class AddressBarView @JvmOverloads constructor(
         editText.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
         editText.imeOptions = EditorInfo.IME_ACTION_GO or EditorInfo.IME_FLAG_NO_EXTRACT_UI
         editText.setSelectAllOnFocus(true)
-        Ui.font(editText, "medium")
+        Ui.mono(editText)
+        editText.setTextSize(13.5f)
         addView(editText, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
 
         reload = ImageButton(context)
@@ -95,13 +106,8 @@ class AddressBarView @JvmOverloads constructor(
         }
 
         editText.setOnFocusChangeListener { _, hasFocus ->
-            setBackground(
-                Ui.round(
-                    context, 24f, palette.surface2,
-                    if (hasFocus) palette.accent else palette.line,
-                    if (hasFocus) 1.6f else 1f
-                )
-            )
+            glassFocused = hasFocus
+            applyGlassBackground(hasFocus)
             if (hasFocus) {
                 editText.selectAll()
                 postDelayed({ if (editText.hasFocus()) Ui.showKeyboard(editText) }, 90L)
@@ -120,6 +126,45 @@ class AddressBarView @JvmOverloads constructor(
                 onReload?.invoke()
             }
         }
+    }
+
+    private fun applyGlassBackground(focused: Boolean) {
+        val p = PaletteManager.current(context)
+        background = Glass.drawable(context, 24f, p, level = 0)
+        outlineProvider = Glass.roundOutline(Ui.dp(context, 24f).toFloat())
+        clipToOutline = true
+        alpha = if (focused) 1f else 0.96f
+    }
+
+    /** Refresh the glass fill when the theme or transparency settings changed. */
+    fun refreshGlass() {
+        applyGlassBackground(glassFocused)
+    }
+
+    override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+        val prefs = runCatching { Prefs.get(context) }.getOrNull()
+        if (prefs?.swipeAddressBar != true) return super.onInterceptTouchEvent(ev)
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                touchDownX = ev.x
+                touchDownY = ev.y
+                swipeHandled = false
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (!swipeHandled) {
+                    val dx = ev.x - touchDownX
+                    val dy = ev.y - touchDownY
+                    if (kotlin.math.abs(dx) > Ui.dp(context, 56) && kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.6f) {
+                        swipeHandled = true
+                        editText.clearFocus()
+                        Ui.hideKeyboard(editText)
+                        onSwipeTab?.invoke(if (dx < 0) 1 else -1)
+                    }
+                }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> swipeHandled = false
+        }
+        return super.onInterceptTouchEvent(ev)
     }
 
     private fun submit() {

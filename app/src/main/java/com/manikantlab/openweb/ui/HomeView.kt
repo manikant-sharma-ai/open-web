@@ -112,7 +112,7 @@ class HomeView(context: android.content.Context) : FrameLayout(context) {
         trackerBadge.orientation = LinearLayout.HORIZONTAL
         trackerBadge.gravity = Gravity.CENTER_VERTICAL
         trackerBadge.setPadding(Ui.dp(context, 12), Ui.dp(context, 7), Ui.dp(context, 13), Ui.dp(context, 7))
-        trackerBadge.background = Ui.round(context, 18f, palette.surface2, palette.line, 1f)
+        trackerBadge.background = Glass.drawable(context, 18f, palette, level = 1)
         trackerBadge.isClickable = true
         trackerBadge.setOnClickListener { onTrackerBadge?.invoke() }
         val badgeIcon = Ui.image(context, R.drawable.ic_shield, palette.text2, 15)
@@ -173,8 +173,8 @@ class HomeView(context: android.content.Context) : FrameLayout(context) {
     }
 
     private fun applyLogo() {
-        val size = prefs.logoVisible
-        logo.visibility = if (size) View.VISIBLE else View.GONE
+        val visible = prefs.logoVisible
+        logo.visibility = if (visible) View.VISIBLE else View.GONE
         val w = Ui.dp(context, prefs.logoWidthDp)
         val h = Ui.dp(context, prefs.logoHeightDp)
         val lp = logo.layoutParams
@@ -182,9 +182,26 @@ class HomeView(context: android.content.Context) : FrameLayout(context) {
         lp.height = h
         logo.layoutParams = lp
         val radius = prefs.logoRadiusDp.toFloat()
-        val pad = Ui.dp(context, if (radius >= 24) 16 else 12)
+        logo.background = Glass.drawable(context, radius, palette, level = 1)
+        logo.clipToOutline = true
+        logo.outlineProvider = Glass.roundOutline(Ui.dp(context, radius).toFloat())
+        val custom = File(context.filesDir, "custom_logo.img")
+        if (prefs.logoMode == 1 && custom.exists()) {
+            val bmp = decodeScaled(custom, 512)
+            if (bmp != null) {
+                logo.clearColorFilter()
+                logo.setImageBitmap(bmp)
+                logo.scaleType = ImageView.ScaleType.CENTER_CROP
+                val pad = Ui.dp(context, 4)
+                logo.setPadding(pad, pad, pad, pad)
+                return
+            }
+        }
+        logo.colorFilter = android.graphics.PorterDuffColorFilter(palette.text, android.graphics.PorterDuff.Mode.SRC_IN)
+        logo.setImageResource(R.drawable.ic_openweb_logo)
+        logo.scaleType = ImageView.ScaleType.FIT_CENTER
+        val pad = Ui.dp(context, if (radius >= 24) 18 else 14)
         logo.setPadding(pad, pad, pad, pad)
-        logo.background = Ui.round(context, radius, palette.surface, palette.line, 1f)
     }
 
     private fun applyWallpaper(forceDecode: Boolean) {
@@ -259,11 +276,12 @@ class HomeView(context: android.content.Context) : FrameLayout(context) {
         if (shortcuts.size < 12) {
             tiles.add(buildTile("+", "Add", onClick = { onAddShortcut?.invoke() }, onLong = null))
         }
+        val columns = prefs.favColumns.coerceIn(3, 6)
         var i = 0
         while (i < tiles.size) {
             val row = LinearLayout(context)
             row.orientation = LinearLayout.HORIZONTAL
-            for (col in 0 until 4) {
+            for (col in 0 until columns) {
                 if (i < tiles.size) {
                     val tile = tiles[i]
                     i++
@@ -304,7 +322,7 @@ class HomeView(context: android.content.Context) : FrameLayout(context) {
         box.includeFontPadding = false
         box.isSingleLine = true
         Ui.font(box, "semibold")
-        box.background = Ui.round(context, 17f, palette.surface2, palette.line, 1f)
+        box.background = Glass.drawable(context, 17f, palette, level = 1)
         tile.addView(box, LinearLayout.LayoutParams(Ui.dp(context, 54), Ui.dp(context, 54)))
 
         val name = TextView(context)

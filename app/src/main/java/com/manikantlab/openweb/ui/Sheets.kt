@@ -5,6 +5,7 @@ import android.content.Context
 import android.graphics.Color
 import android.graphics.PorterDuff
 import android.graphics.drawable.ColorDrawable
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.text.InputType
@@ -48,8 +49,9 @@ object Sheets {
         val dialog = BottomSheetDialog(ctx)
         val root = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
-            background = Ui.roundTop(ctx, 26f, p.surface, p.line)
+            background = Glass.drawable(ctx, 26f, p)
             clipToOutline = true
+            outlineProvider = Glass.roundOutline(Ui.dp(ctx, 26f).toFloat())
         }
 
         val handle = View(ctx)
@@ -118,6 +120,7 @@ object Sheets {
                 behavior.maxHeight = (ctx.resources.displayMetrics.heightPixels * 0.92f).toInt()
             }
             dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+            applyGlassWindow(dialog)
         }
         dialog.show()
         return dialog
@@ -315,7 +318,7 @@ object Sheets {
         val dialog = Dialog(ctx)
         val root = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
-            background = Ui.round(ctx, 24f, p.surface, p.line, 1f)
+            background = Glass.drawable(ctx, 24f, p, level = 1)
             setPadding(Ui.dp(ctx, 22), Ui.dp(ctx, 22), Ui.dp(ctx, 22), Ui.dp(ctx, 18))
         }
         root.addView(Ui.text(ctx, title, 19f, p.text, "bold"))
@@ -371,6 +374,7 @@ object Sheets {
         dialog.setContentView(root)
         dialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
         dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        dialog.setOnShowListener { applyGlassWindow(dialog) }
         dialog.show()
         val width = (ctx.resources.displayMetrics.widthPixels * 0.9f).toInt()
         dialog.window?.setLayout(width, ViewGroup.LayoutParams.WRAP_CONTENT)
@@ -395,7 +399,7 @@ object Sheets {
         val dialog = Dialog(ctx)
         val root = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
-            background = Ui.round(ctx, 24f, p.surface, p.line, 1f)
+            background = Glass.drawable(ctx, 24f, p, level = 1)
             setPadding(Ui.dp(ctx, 22), Ui.dp(ctx, 22), Ui.dp(ctx, 22), Ui.dp(ctx, 18))
         }
         root.addView(Ui.text(ctx, title, 19f, p.text, "bold"))
@@ -429,6 +433,7 @@ object Sheets {
         })
         dialog.setContentView(root)
         dialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+        dialog.setOnShowListener { applyGlassWindow(dialog) }
         dialog.show()
         dialog.window?.setLayout((ctx.resources.displayMetrics.widthPixels * 0.88f).toInt(), ViewGroup.LayoutParams.WRAP_CONTENT)
         return dialog
@@ -455,6 +460,20 @@ object Sheets {
                     }
                 )
                 if (i < options.size - 1) content.addView(divider(ctx))
+            }
+        }
+    }
+
+    /** Enables real blur-behind on Android 12+ for dialogs and bottom sheets. */
+    private fun applyGlassWindow(dialog: Dialog) {
+        val w = dialog.window ?: return
+        if (Build.VERSION.SDK_INT >= 31) {
+            val ctx = dialog.context
+            val spec = Glass.spec(ctx)
+            val radiusPx = if (spec.solid || spec.blurDp <= 0) 0 else (spec.blurDp * ctx.resources.displayMetrics.density).toInt()
+            runCatching {
+                if (radiusPx > 0) w.addFlags(WindowManager.LayoutParams.FLAG_BLUR_BEHIND)
+                w.attributes = w.attributes.apply { blurBehindRadius = radiusPx }
             }
         }
     }

@@ -2,8 +2,11 @@ package com.manikantlab.openweb.ui
 
 import android.app.Activity
 import android.content.Context
+import android.content.res.Configuration
 import android.graphics.PorterDuff
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -21,12 +24,13 @@ import java.util.Date
 import java.util.Locale
 
 object ThemeMode {
-    const val LIGHT = 0
-    const val DARK = 1
-    const val AMOLED = 2
+    const val SYSTEM = 0
+    const val LIGHT = 1
+    const val DARK = 2
+    const val AMOLED = 3
 }
 
-/** Runtime monochrome palette. Pure AMOLED black (#000000) is a first-class mode. */
+/** Runtime monochrome palette. Dark and Pure AMOLED both sit on a #000000 base. */
 data class Palette(
     val mode: Int,
     val isLight: Boolean,
@@ -42,39 +46,50 @@ data class Palette(
     val danger: Int,
     val scrim: Int
 ) {
-    val isDark: Boolean get() = mode != ThemeMode.LIGHT
+    val isDark: Boolean get() = !isLight
     val isAmoled: Boolean get() = mode == ThemeMode.AMOLED
 }
 
 object PaletteManager {
-    fun current(context: Context): Palette = forMode(Prefs.get(context).themeMode)
+    fun current(context: Context): Palette {
+        val prefs = Prefs.get(context)
+        val mode = prefs.themeMode
+        val resolved = if (mode == ThemeMode.SYSTEM) {
+            val night = (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+            if (night) ThemeMode.DARK else ThemeMode.LIGHT
+        } else mode
+        return forMode(resolved)
+    }
 
     fun forMode(mode: Int): Palette = when (mode) {
         ThemeMode.AMOLED -> Palette(
             mode = ThemeMode.AMOLED, isLight = false,
-            bg = 0xFF000000.toInt(), surface = 0xFF070707.toInt(), surface2 = 0xFF111111.toInt(),
-            text = 0xFFFFFFFF.toInt(), text2 = 0xFFBDBDBD.toInt(), hint = 0xFF808080.toInt(),
-            line = 0xFF1F1F1F.toInt(), accent = 0xFFFFFFFF.toInt(), onAccent = 0xFF000000.toInt(),
-            danger = 0xFFFF6B6B.toInt(), scrim = 0xB3000000.toInt()
+            bg = 0xFF000000.toInt(), surface = 0xFF0E0E0E.toInt(), surface2 = 0xFF181818.toInt(),
+            text = 0xFFFFFFFF.toInt(), text2 = 0xFFA3A3A3.toInt(), hint = 0xFF737373.toInt(),
+            line = 0x26FFFFFF, accent = 0xFFFFFFFF.toInt(), onAccent = 0xFF000000.toInt(),
+            danger = 0xFFFFFFFF.toInt(), scrim = 0xB3000000.toInt()
         )
         ThemeMode.DARK -> Palette(
             mode = ThemeMode.DARK, isLight = false,
-            bg = 0xFF0D0D0D.toInt(), surface = 0xFF141414.toInt(), surface2 = 0xFF1C1C1C.toInt(),
-            text = 0xFFF5F5F5.toInt(), text2 = 0xFFB8B8B8.toInt(), hint = 0xFF8A8A8A.toInt(),
-            line = 0xFF2A2A2A.toInt(), accent = 0xFFF5F5F5.toInt(), onAccent = 0xFF0D0D0D.toInt(),
-            danger = 0xFFF2B8B5.toInt(), scrim = 0xB3000000.toInt()
+            bg = 0xFF000000.toInt(), surface = 0xFF0E0E0E.toInt(), surface2 = 0xFF181818.toInt(),
+            text = 0xFFFFFFFF.toInt(), text2 = 0xFFA3A3A3.toInt(), hint = 0xFF737373.toInt(),
+            line = 0x26FFFFFF, accent = 0xFFFFFFFF.toInt(), onAccent = 0xFF000000.toInt(),
+            danger = 0xFFFFFFFF.toInt(), scrim = 0xB3000000.toInt()
         )
         else -> Palette(
             mode = ThemeMode.LIGHT, isLight = true,
             bg = 0xFFFFFFFF.toInt(), surface = 0xFFFFFFFF.toInt(), surface2 = 0xFFF5F5F5.toInt(),
-            text = 0xFF0D0D0D.toInt(), text2 = 0xFF4A4A4A.toInt(), hint = 0xFF8A8A8A.toInt(),
-            line = 0xFFE4E4E4.toInt(), accent = 0xFF0D0D0D.toInt(), onAccent = 0xFFFFFFFF.toInt(),
-            danger = 0xFFB3261E.toInt(), scrim = 0x66000000.toInt()
+            text = 0xFF000000.toInt(), text2 = 0xFF5A5A5A.toInt(), hint = 0xFF8A8A8A.toInt(),
+            line = 0x1A000000, accent = 0xFF000000.toInt(), onAccent = 0xFFFFFFFF.toInt(),
+            danger = 0xFF000000.toInt(), scrim = 0x66000000.toInt()
         )
     }
 
-    fun nightModeFor(mode: Int): Int =
-        if (mode == ThemeMode.LIGHT) AppCompatDelegate.MODE_NIGHT_NO else AppCompatDelegate.MODE_NIGHT_YES
+    fun nightModeFor(mode: Int): Int = when (mode) {
+        ThemeMode.SYSTEM -> AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM
+        ThemeMode.LIGHT -> AppCompatDelegate.MODE_NIGHT_NO
+        else -> AppCompatDelegate.MODE_NIGHT_YES
+    }
 
     fun applySystemBars(activity: Activity, palette: Palette) {
         val controller = WindowInsetsControllerCompat(activity.window, activity.window.decorView)
@@ -84,8 +99,9 @@ object PaletteManager {
     }
 }
 
-/** Small UI construction helpers shared by every screen (all typography uses Plus Jakarta Sans). */
+/** Small UI construction helpers shared by every screen (Plus Jakarta Sans / Inter + mono utility). */
 object Ui {
+
     fun dp(context: Context, value: Number): Int =
         (value.toFloat() * context.resources.displayMetrics.density + 0.5f).toInt()
 
@@ -108,15 +124,53 @@ object Ui {
         return d
     }
 
-    fun font(tv: TextView, weight: String = "regular") {
-        val res = when (weight) {
-            "bold" -> R.font.jakarta_bold
-            "semibold" -> R.font.jakarta_semibold
-            "medium" -> R.font.jakarta_medium
-            "extrabold" -> R.font.jakarta_extrabold
-            else -> R.font.jakarta_regular
+    private fun jakartaRes(weight: String): Int = when (weight) {
+        "bold" -> R.font.jakarta_bold
+        "semibold" -> R.font.jakarta_semibold
+        "medium" -> R.font.jakarta_medium
+        "extrabold" -> R.font.jakarta_extrabold
+        else -> R.font.jakarta_regular
+    }
+
+    private fun systemTypeface(weight: String): Typeface {
+        val w = when (weight) {
+            "bold" -> 700
+            "extrabold" -> 800
+            "semibold" -> 600
+            "medium" -> 500
+            else -> 400
         }
-        runCatching { tv.typeface = ResourcesCompat.getFont(tv.context, res) }
+        return if (Build.VERSION.SDK_INT >= 28) {
+            Typeface.create(Typeface.SANS_SERIF, w, false)
+        } else {
+            Typeface.create(
+                if (w >= 600) "sans-serif-medium" else "sans-serif",
+                if (w >= 700) Typeface.BOLD else Typeface.NORMAL
+            )
+        }
+    }
+
+    /** Applies the selected UI typeface family (Plus Jakarta Sans / Inter / System / Monospace). */
+    fun font(tv: TextView, weight: String = "regular") {
+        val family = runCatching { Prefs.get(tv.context).fontFamily }.getOrDefault(0)
+        runCatching {
+            tv.typeface = when (family) {
+                1 -> ResourcesCompat.getFont(tv.context, R.font.inter_variable) ?: systemTypeface(weight)
+                2 -> systemTypeface(weight)
+                3 -> Typeface.MONOSPACE
+                else -> ResourcesCompat.getFont(tv.context, jakartaRes(weight)) ?: systemTypeface(weight)
+            }
+        }
+    }
+
+    /** Monospace typeface for URLs, logs and SHA-256 hashes. */
+    fun mono(tv: TextView) {
+        runCatching { tv.typeface = Typeface.MONOSPACE }
+    }
+
+    /** Monospace EditText (address bar / URL inputs). */
+    fun mono(edit: android.widget.EditText) {
+        runCatching { edit.typeface = Typeface.MONOSPACE }
     }
 
     fun text(context: Context, value: CharSequence, sizeSp: Float, color: Int, weight: String = "regular"): TextView {
@@ -126,6 +180,12 @@ object Ui {
         tv.setTextColor(color)
         tv.includeFontPadding = false
         font(tv, weight)
+        return tv
+    }
+
+    fun monoText(context: Context, value: CharSequence, sizeSp: Float, color: Int, weight: String = "regular"): TextView {
+        val tv = text(context, value, sizeSp, color, weight)
+        mono(tv)
         return tv
     }
 
