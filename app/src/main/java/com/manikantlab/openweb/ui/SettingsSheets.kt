@@ -742,23 +742,28 @@ object SettingsSheets {
         val prefs = Prefs.get(ctx)
         val p = PaletteManager.current(ctx)
         var ref: BottomSheetDialog? = null
-        val dialog = Sheets.show(activity, "Local Dev Whitelist", actionLabel = "Add") {
-            ref?.dismiss()
-            Handler(Looper.getMainLooper()).postDelayed({
-                Sheets.formDialog(
-                    activity,
-                    "Allow local dev server",
-                    "Only loopback entries in the form host:port are accepted (localhost or 127.0.0.1). Every other private / LAN host stays blocked by the SSRF shield, and public traffic stays HTTPS-first.",
-                    listOf(Sheets.FieldSpec("host:port", "", "localhost:8080", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)),
-                    positiveLabel = "Whitelist"
-                ) { values ->
-                    val entry = values[0].trim().lowercase()
-                    if (!Security.isValidDevWhitelistEntry(entry)) return@formDialog "Use localhost:port or 127.0.0.1:port (port 1–65535)"
-                    if (!prefs.addDevWhitelist(entry)) return@formDialog "Could not add that entry"
-                    null
-                }
-            }, 150L)
-        } { content, d ->
+        val dialog = Sheets.show(
+            activity,
+            "Local Dev Whitelist",
+            actionLabel = "Add",
+            action = {
+                ref?.dismiss()
+                Handler(Looper.getMainLooper()).postDelayed({
+                    Sheets.formDialog(
+                        activity,
+                        "Allow local dev server",
+                        "Only loopback entries in the form host:port are accepted (localhost or 127.0.0.1). Every other private / LAN host stays blocked by the SSRF shield, and public traffic stays HTTPS-first.",
+                        listOf(Sheets.FieldSpec("host:port", "", "localhost:8080", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)),
+                        positiveLabel = "Whitelist"
+                    ) { values ->
+                        val entry = values[0].trim().lowercase()
+                        if (!Security.isValidDevWhitelistEntry(entry)) return@formDialog "Use localhost:port or 127.0.0.1:port (port 1–65535)"
+                        if (!prefs.addDevWhitelist(entry)) return@formDialog "Could not add that entry"
+                        null
+                    }
+                }, 150L)
+            }
+        ) { content, d ->
             ref = d
             val note = Ui.text(
                 ctx,

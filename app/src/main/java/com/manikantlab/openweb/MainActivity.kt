@@ -1241,7 +1241,7 @@ class MainActivity : AppCompatActivity() {
     /** Installs per-tab document-start JS: site shims, anti-fingerprint, forced zoom and user scripts. */
     internal fun installDocScripts(tab: BrowserTab) {
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) return
-        tab.docScripts.forEach { handler -> runCatching { WebViewCompat.removeDocumentStartJavaScript(tab.webView, handler) } }
+        tab.docScripts.forEach { handler -> runCatching { handler.remove() } }
         tab.docScripts.clear()
         val host = tab.host()
         val sb = StringBuilder()

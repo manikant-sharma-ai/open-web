@@ -171,7 +171,7 @@ internal fun MainActivity.startDownloadFlow(rawUrl: String, suggested: String, m
 
     val started = Downloads.start(ctx, rawUrl, suggested, mime, contentLength) { record, progress, state, message ->
         currentRecord = record
-        downloadProgress[record.id] = DownloadUiState(progress, state, message)
+        downloadProgress[record.id] = MainActivity.DownloadUiState(progress, state, message)
         when (state) {
             Downloads.STATE_RUNNING -> {
                 if (progress >= 0) {
