@@ -21,6 +21,87 @@ object Security {
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     const val IPHONE_UA =
         "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
+    const val WINDOWS_CHROME_UA =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    const val LINUX_FIREFOX_UA =
+        "Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0"
+    const val MINIMAL_UA =
+        "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+
+    /** Resolves the effective user agent from the UA preset, per-tab mode and desktop permission. */
+    fun resolveUserAgent(prefs: Prefs, tabUaMode: Int, desktop: Boolean): String {
+        if (tabUaMode == 2) return IPHONE_UA
+        if (desktop || tabUaMode == 1) return DESKTOP_UA
+        return when (prefs.uaPreset) {
+            UaPreset.WINDOWS_CHROME -> WINDOWS_CHROME_UA
+            UaPreset.LINUX_FIREFOX -> LINUX_FIREFOX_UA
+            UaPreset.MINIMAL -> MINIMAL_UA
+            UaPreset.CUSTOM -> prefs.uaCustom.ifBlank { MOBILE_UA }
+            else -> MOBILE_UA
+        }
+    }
+
+    private val TRACKING_PARAMS = setOf("fbclid", "gclid", "si", "igshid", "ref_src")
+
+    private fun isTrackingParam(key: String): Boolean {
+        val k = key.lowercase()
+        return k.startsWith("utm_") || k in TRACKING_PARAMS
+    }
+
+    /** Removes utm_*, fbclid, gclid, si, igshid and ref_src query parameters, preserving the rest. */
+    fun stripTrackingParams(rawUrl: String): String {
+        if (!rawUrl.startsWith("http://", true) && !rawUrl.startsWith("https://", true)) return rawUrl
+        return runCatching {
+            val uri = Uri.parse(rawUrl)
+            val query = uri.encodedQuery ?: return rawUrl
+            val kept = query.split('&').filter { pair ->
+                val key = Uri.decode(pair.substringBefore('='))
+                key.isNotBlank() && !isTrackingParam(key)
+            }
+            if (kept.size == query.split('&').size) return rawUrl
+            val builder = uri.buildUpon().encodedQuery(if (kept.isEmpty()) null else kept.joinToString("&"))
+            builder.build().toString()
+        }.getOrDefault(rawUrl)
+    }
+
+    private val DEV_WHITELIST_REGEX = Regex("^(localhost|127\\.0\\.0\\.1):(\\d{1,5})$")
+
+    /** Only explicit loopback host:port entries such as localhost:8080 or 127.0.0.1:3000 are valid. */
+    fun isValidDevWhitelistEntry(entry: String): Boolean {
+        val m = DEV_WHITELIST_REGEX.matchEntire(entry.trim().lowercase()) ?: return false
+        val port = m.groupValues[2].toIntOrNull() ?: return false
+        return port in 1..65535
+    }
+
+    /** Local network / SSRF shield: loopback, RFC1918, link-local, CGNAT, IPv6 ULA/link-local, metadata. */
+    fun isPrivateHost(rawHost: String): Boolean {
+        val host = rawHost.trim().trim('[', ']').lowercase().trimEnd('.')
+        if (host.isEmpty()) return false
+        if (host == "localhost" || host.endsWith(".localhost") || host.endsWith(".local")) return true
+        if (host == "metadata.google.internal" || host == "metadata") return true
+        if (host == "::1" || host == "0:0:0:0:0:0:0:1") return true
+        if (host.startsWith("fc") || host.startsWith("fd") || host.startsWith("fe80:")) return true
+        val parts = host.split('.')
+        if (parts.size == 4 && parts.all { it.isNotEmpty() && it.length <= 3 && it.all { c -> c.isDigit() } }) {
+            val octets = parts.map { it.toInt() }
+            if (octets.any { it !in 0..255 }) return false
+            val a = octets[0]
+            val b = octets[1]
+            return a == 0 || a == 10 || a == 127 ||
+                (a == 169 && b == 254) ||
+                (a == 172 && b in 16..31) ||
+                (a == 192 && b == 168) ||
+                (a == 100 && b in 64..127)
+        }
+        // Numeric forms such as 2130706433 or 0x7f000001 resolve to loopback on many stacks.
+        val numeric = host.toLongOrNull() ?: runCatching { host.removePrefix("0x").toLong(16) }.getOrNull()
+        if (numeric != null) return numeric in 0..0xFFFFFFFFL
+        return false
+    }
+
+    fun firstPartyHost(url: String): String = runCatching { Uri.parse(url).host }.getOrNull()?.lowercase() ?: ""
+
+    /** Keeps local messages purely monochrome. */
 
     const val REPORT_ABUSE_URL = "https://safebrowsing.google.com/safebrowsing/report_phish/?url="
     const val TRANSLATE_URL = "https://translate.google.com/translate?sl=auto&tl=en&u="
@@ -124,6 +205,126 @@ object Security {
         }
         if (looksLikeUrl(s)) return normalizeAddress(s)
         return buildSearchUrl(prefs.engine(prefs.searchEngineId).template, s)
+    }
+
+    /** True when the URL targets loopback / private LAN / cloud metadata (SSRF shield). */
+    fun isPrivateUrl(url: String): Boolean {
+        val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return false
+        val host = uri.host ?: return false
+        return isPrivateHost(host)
+    }
+
+    /** Explicit local dev whitelist check: http/https localhost/127.0.0.1 with a listed port. */
+    fun isDevAllowedUrl(prefs: Prefs, url: String): Boolean {
+        val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return false
+        val scheme = uri.scheme?.lowercase() ?: return false
+        if (scheme != "http" && scheme != "https") return false
+        val host = uri.host?.lowercase() ?: return false
+        if (host != "localhost" && host != "127.0.0.1") return false
+        val port = if (uri.port > 0) uri.port else if (scheme == "https") 443 else 80
+        return prefs.devWhitelist().contains("$host:$port")
+    }
+
+    /** HTTPS-first unless the URL is an explicitly whitelisted local development server. */
+    fun secureUrl(prefs: Prefs, url: String): String {
+        val raw = url.trim()
+        if (raw.startsWith("http://", true) && isDevAllowedUrl(prefs, raw)) return raw
+        return httpsUpgrade(raw)
+    }
+
+    /** SSRF shield: public hosts pass; loopback/LAN/metadata pass only as explicit dev whitelist. */
+    fun passesSsrfShield(prefs: Prefs, url: String): Boolean {
+        if (!isPrivateUrl(url)) return true
+        return isDevAllowedUrl(prefs, url)
+    }
+
+    private fun wildcardRegex(pattern: String, anchoredStart: Boolean, anchoredEnd: Boolean): Regex? = runCatching {
+        val sb = StringBuilder()
+        if (anchoredStart) sb.append("^")
+        for (c in pattern) {
+            when (c) {
+                '*' -> sb.append(".*")
+                '^' -> sb.append("(?:[^A-Za-z0-9_.%-]|$)")
+                else -> sb.append(Regex.escape(c.toString()))
+            }
+        }
+        if (anchoredEnd) sb.append("$")
+        Regex(sb.toString(), RegexOption.IGNORE_CASE)
+    }.getOrNull()
+
+    /**
+     * Minimal EasyList-compatible matcher for user-supplied custom rules:
+     *  - `@@` rules are exceptions and win over blocking rules;
+     *  - `||domain^` / `||domain` match the host or any subdomain;
+     *  - `|` anchors, `^` is a separator and `*` is a wildcard;
+     *  - `/regex/` lines are matched as regular expressions;
+     *  - anything else is a case-insensitive substring match against the full URL.
+     */
+    fun matchesCustomFilter(prefs: Prefs, url: String): Boolean {
+        val rules = prefs.customFilters()
+        if (rules.isEmpty()) return false
+        val host = firstPartyHost(url)
+        var blocked = false
+        for (raw in rules) {
+            val rule = raw.trim()
+            if (rule.isEmpty() || rule.startsWith("!") || rule.startsWith("[")) continue
+            val exception = rule.startsWith("@@")
+            val body = if (exception) rule.removePrefix("@@") else rule
+            if (body.isEmpty()) continue
+            val matched = when {
+                body.length > 2 && body.startsWith("/") && body.endsWith("/") -> runCatching {
+                    Regex(body.substring(1, body.length - 1), RegexOption.IGNORE_CASE).containsMatchIn(url)
+                }.getOrDefault(false)
+                body.startsWith("||") -> {
+                    val domain = body.removePrefix("||").substringBefore('^').substringBefore('/').substringBefore('*').lowercase()
+                    domain.isNotEmpty() && (host == domain || host.endsWith(".$domain"))
+                }
+                body.startsWith("|") -> {
+                    val pattern = body.removePrefix("|").removeSuffix("|")
+                    wildcardRegex(pattern, anchoredStart = true, anchoredEnd = body.endsWith("|"))?.containsMatchIn(url) ?: false
+                }
+                else -> {
+                    val clean = if (body.endsWith("|")) body.removeSuffix("|") else body
+                    val regex = wildcardRegex(clean, anchoredStart = false, anchoredEnd = body.endsWith("|"))
+                    if (regex != null && regex.containsMatchIn(url)) true else url.contains(body, ignoreCase = true)
+                }
+            }
+            if (matched) {
+                if (exception) return false
+                blocked = true
+            }
+        }
+        return blocked
+    }
+
+    /**
+     * On-device anti-fingerprint hardening injected at document start. Each toggle only adds
+     * resistance; nothing here contacts a server.
+     */
+    fun antiFingerprintScript(prefs: Prefs): String {
+        if (!prefs.webrtcProtect && !prefs.canvasResist && !prefs.webglResist && !prefs.audioResist && !prefs.strictReferrer) return ""
+        val sb = StringBuilder()
+        sb.append("(function(){try{")
+        if (prefs.strictReferrer) {
+            sb.append("try{Object.defineProperty(document,'referrer',{get:function(){return '';}});}catch(e){}")
+        }
+        if (prefs.webrtcProtect) {
+            sb.append("try{var W=window.RTCPeerConnection||window.webkitRTCPeerConnection;if(W){window.RTCPeerConnection=function(c){var p=new W(c);try{p.createDataChannel=function(){return null;};}catch(e){}return p;};}}catch(e){}")
+            sb.append("try{if(navigator.mediaDevices&&navigator.mediaDevices.enumerateDevices){navigator.mediaDevices.enumerateDevices=function(){return Promise.resolve([]);};}}catch(e){}")
+        }
+        if (prefs.canvasResist) {
+            sb.append("try{var g=HTMLCanvasElement.prototype.getContext;HTMLCanvasElement.prototype.getContext=function(t,a){var c=g.call(this,t,a);if(c&&t==='2d'){var f=c.getImageData;c.getImageData=function(x,y,w,h){var d=f.call(this,x,y,w,h);if(d&&d.data&&d.data.length>0){d.data[0]=(d.data[0]+1)%256;}return d;};}return c;};}catch(e){}")
+            sb.append("try{var td=HTMLCanvasElement.prototype.toDataURL;HTMLCanvasElement.prototype.toDataURL=function(){var r=td.apply(this,arguments);return String(r).replace(/=+$/,'=')+'A';};}catch(e){}")
+        }
+        if (prefs.webglResist) {
+            sb.append("try{var gp=WebGLRenderingContext&&WebGLRenderingContext.prototype;if(gp){var pr=gp.getParameter;gp.getParameter=function(v){if(v===37445||v===37446)return 'Open Web';return pr.call(this,v);};}}catch(e){}")
+            sb.append("try{var g2=WebGL2RenderingContext&&WebGL2RenderingContext.prototype;if(g2){var pr2=g2.getParameter;g2.getParameter=function(v){if(v===37445||v===37446)return 'Open Web';return pr2.call(this,v);};}}catch(e){}")
+        }
+        if (prefs.audioResist) {
+            sb.append("try{var ac=window.AudioContext||window.webkitAudioContext;if(ac&&ac.prototype){var og=ac.prototype.createGain;ac.prototype.createGain=function(){var g=og.apply(this,arguments);try{g.gain.value=0.999;}catch(e){}return g;};}}catch(e){}")
+        }
+        sb.append("}catch(e){}})();")
+        return sb.toString()
     }
 
     fun escapeHtml(s: String): String = s

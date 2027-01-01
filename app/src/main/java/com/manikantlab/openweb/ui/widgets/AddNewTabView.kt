@@ -1,5 +1,21 @@
 package com.manikantlab.openweb.ui.widgets
 
+/*
+ * Uiverse.io component: OnCloud125252/angry-dragonfly-77
+ * https://uiverse.io/OnCloud125252/angry-dragonfly-77
+ * MIT License — Copyright (c) Uiverse.io / OnCloud125252
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy of this software
+ * and associated documentation files (the "Software"), to deal in the Software without
+ * restriction, including without limitation the rights to use, copy, modify, merge, publish,
+ * distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the
+ * Software is furnished to do so, subject to the following conditions: The above copyright
+ * notice and this permission notice shall be included in all copies or substantial portions of
+ * the Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND.
+ *
+ * Re-implemented natively in Kotlin for Open Web (Black & White + Liquid Glass).
+ */
+
 import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
@@ -13,12 +29,6 @@ import android.view.View
 import android.view.animation.PathInterpolator
 import com.manikantlab.openweb.ui.PaletteManager
 
-/**
- * Add-New-Tab button: square black/white button with a corner diagonal wipe and a rotating "+" icon.
- *
- * Micro-interaction adapted from Uiverse.io concept "angry-dragonfly-77" by OnCloud125252 (MIT License).
- * Re-implemented natively in Kotlin Canvas.
- */
 class AddNewTabView @JvmOverloads constructor(
     context: Context,
     attrs: AttributeSet? = null,
@@ -53,7 +63,7 @@ class AddNewTabView @JvmOverloads constructor(
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        val desired = UiDp.px(context, 48)
+        val desired = UiDp.px(context, 40)
         setMeasuredDimension(resolveSize(desired, widthMeasureSpec), resolveSize(desired, heightMeasureSpec))
     }
 
@@ -99,7 +109,7 @@ class AddNewTabView @JvmOverloads constructor(
             start()
         }
 
-        rotAnim = ValueAnimator.ofFloat(rotation, rotation + 90f).apply {
+        rotAnim = ValueAnimator.ofFloat(rotation, rotation + 180f).apply {
             duration = 300L
             interpolator = ease
             addUpdateListener {

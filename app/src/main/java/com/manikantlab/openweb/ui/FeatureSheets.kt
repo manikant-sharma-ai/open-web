@@ -2,13 +2,12 @@ package com.manikantlab.openweb.ui
 
 import android.content.Context
 import android.graphics.PorterDuff
-import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.text.InputType
+import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
-import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -16,29 +15,33 @@ import android.widget.TextView
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.manikantlab.openweb.MainActivity
 import com.manikantlab.openweb.R
+import com.manikantlab.openweb.addCurrentBookmark
 import com.manikantlab.openweb.addToHomeScreen
+import com.manikantlab.openweb.copyToClipboard
+import com.manikantlab.openweb.openAskAi
+import com.manikantlab.openweb.data.Credential
 import com.manikantlab.openweb.data.Prefs
 import com.manikantlab.openweb.data.SearchEngine
 import com.manikantlab.openweb.data.Security
 import com.manikantlab.openweb.data.SiteConfig
+import com.manikantlab.openweb.data.SitePerm
+import com.manikantlab.openweb.data.Vault
 import com.manikantlab.openweb.editShortcutDialog
 import com.manikantlab.openweb.openTranslate
 import com.manikantlab.openweb.printCurrentPage
 import com.manikantlab.openweb.readerMode
 import com.manikantlab.openweb.reportCurrentPage
 import com.manikantlab.openweb.saveCurrentPage
-import com.manikantlab.openweb.setUserAgentMode
 import com.manikantlab.openweb.shareCurrentPage
 import com.manikantlab.openweb.toggleReadAloud
 import com.manikantlab.openweb.viewSource
+import com.manikantlab.openweb.ui.widgets.ToggleSwitchView
 
 /**
- * Feature sheets: search-engine manager, per-site controls, user agent, text size, translation
- * and the bridge to every library / settings / page-tool surface.
+ * Feature sheets: search-engine manager, per-site permissions & configuration, text size,
+ * translation, password vault and the bridge to every library / settings / page-tool surface.
  */
 object FeatureSheets {
-
-    private data class HubAction(val title: String, val sub: String, val icon: Int, val action: () -> Unit)
 
     // ------------------------------------------------------------------ page tool bridge
 
@@ -63,6 +66,17 @@ object FeatureSheets {
     fun showSniffer(activity: MainActivity) = LibrarySheets.showSniffer(activity)
     fun showShortcutManager(activity: MainActivity) = LibrarySheets.showShortcutManager(activity)
     fun showScripts(activity: MainActivity) = LibrarySheets.showScripts(activity)
+    fun showSettings(activity: MainActivity) = SettingsSheets.showSettings(activity)
+    fun showAiTools(activity: MainActivity) = SettingsSheets.showAiDevTools(activity)
+
+    private fun openAfter(dialog: BottomSheetDialog?, delay: Long = 150L, action: () -> Unit) {
+        dialog?.dismiss()
+        Handler(Looper.getMainLooper()).postDelayed(action, delay)
+    }
+
+    private fun reopen(activity: MainActivity, dialog: BottomSheetDialog, action: () -> Unit) {
+        openAfter(dialog, 150L, action)
+    }
 
     // ------------------------------------------------------------------ search engines
 
@@ -74,162 +88,159 @@ object FeatureSheets {
         val dialog = Sheets.show(
             activity,
             "Search engines",
-            actionLabel = "Add custom",
+            actionLabel = "New engine",
             action = {
                 ref?.dismiss()
-                Handler(Looper.getMainLooper()).postDelayed({ editEngineDialog(activity, null) }, 160L)
+                Handler(Looper.getMainLooper()).postDelayed({ editEngineDialog(activity, null) }, 150L)
             }
         ) { content, d ->
             ref = d
-            val note = Controls.infoCard(
+            val note = Ui.text(
                 ctx,
-                "Private by default",
-                "DuckDuckGo is the default. Type a shortcut (like d, b, s or g) followed by a space and a query to search with that engine. Custom engines must use an HTTPS endpoint with %s where the query goes.",
-                R.drawable.ic_shield
+                "Public defaults (DuckDuckGo default, Brave, Startpage, Google) plus your own HTTPS engines. Tap to make active · arrows reorder · custom engines can be edited or deleted.",
+                12.5f, p.text2, "medium"
             )
-            Controls.addRow(ctx, content, note, 4)
+            note.setLineSpacing(Ui.dp(ctx, 2).toFloat(), 1f)
+            note.setPadding(Ui.dp(ctx, 6), Ui.dp(ctx, 2), Ui.dp(ctx, 6), Ui.dp(ctx, 8))
+            content.addView(note)
 
-            val engines = prefs.allEngines()
+            val order = prefs.engineOrder()
+            val engines = order.mapNotNull { id -> prefs.allEngines().firstOrNull { it.id == id } }
             engines.forEachIndexed { index, engine ->
-                val selected = prefs.searchEngineId == engine.id
-                val trailing = LinearLayout(ctx).apply {
+                val active = engine.id == prefs.searchEngineId
+                val row = LinearLayout(ctx).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
+                    minimumHeight = Ui.dp(ctx, 60)
+                    setPadding(Ui.dp(ctx, 6), Ui.dp(ctx, 6), Ui.dp(ctx, 4), Ui.dp(ctx, 6))
+                    isClickable = true
+                    background = Ui.selectableBg(ctx, false)
                 }
-                if (!engine.builtIn) {
-                    trailing.addView(Controls.miniButton(ctx, R.drawable.ic_edit, "Edit ${engine.title}") {
-                        d.dismiss()
-                        Handler(Looper.getMainLooper()).postDelayed({ editEngineDialog(activity, engine) }, 160L)
-                    }, LinearLayout.LayoutParams(Ui.dp(ctx, 36), Ui.dp(ctx, 36)))
-                }
-                if (selected) {
-                    trailing.addView(
-                        Ui.image(ctx, R.drawable.ic_check, p.accent, 18),
-                        LinearLayout.LayoutParams(Ui.dp(ctx, 26), Ui.dp(ctx, 26)).apply { marginStart = Ui.dp(ctx, 4) }
-                    )
-                }
-                var sub = "Shortcut \"${engine.shortcut}\" · ${Ui.prettyUrl(engine.template.replace("%s", "…"))}"
-                if (!engine.builtIn) sub += " · custom"
-                val row = Sheets.row(
+                val mark = Ui.image(ctx, if (active) R.drawable.ic_check else R.drawable.ic_globe, if (active) p.text else p.text2, 18)
+                row.addView(mark, LinearLayout.LayoutParams(Ui.dp(ctx, 24), Ui.dp(ctx, 24)))
+                val col = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
+                val title = Ui.text(ctx, engine.title, 14.5f, p.text, "semibold")
+                title.isSingleLine = true
+                title.ellipsize = TextUtils.TruncateAt.END
+                col.addView(title)
+                val sub = Ui.text(
                     ctx,
-                    engine.title,
-                    sub,
-                    R.drawable.ic_globe,
-                    if (trailing.childCount > 0) trailing else null
-                ) {
-                    prefs.searchEngineId = engine.id
-                    Sheets.toast(ctx, "${engine.title} is now your search engine")
-                    d.dismiss()
-                    Handler(Looper.getMainLooper()).postDelayed({ showSearchEngines(activity) }, 140L)
+                    (if (engine.builtIn) "Built-in" else "Custom") + " · shortcut “${engine.shortcut.ifBlank { "—" }}”" + (if (active) " · active" else ""),
+                    11.5f, p.text2, "medium"
+                )
+                sub.isSingleLine = true
+                sub.ellipsize = TextUtils.TruncateAt.END
+                col.addView(sub)
+                row.addView(col, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginStart = Ui.dp(ctx, 8)
+                })
+
+                fun smallBtn(icon: Int, desc: String, enabled: Boolean, action: () -> Unit): ImageButton {
+                    val b = ImageButton(ctx)
+                    b.setImageResource(icon)
+                    b.setColorFilter(if (enabled) p.text2 else p.hint, PorterDuff.Mode.SRC_IN)
+                    b.scaleType = ImageView.ScaleType.FIT_CENTER
+                    b.background = Ui.selectableBg(ctx, true)
+                    val pad = Ui.dp(ctx, 7)
+                    b.setPadding(pad, pad, pad, pad)
+                    b.contentDescription = desc
+                    b.isEnabled = enabled
+                    b.alpha = if (enabled) 1f else 0.3f
+                    b.setOnClickListener { action() }
+                    return b
                 }
+
+                row.addView(smallBtn(R.drawable.ic_chevron_up, "Move up", index > 0) {
+                    prefs.moveEngine(engine.id, -1)
+                    reopen(activity, d) { showSearchEngines(activity) }
+                }, LinearLayout.LayoutParams(Ui.dp(ctx, 30), Ui.dp(ctx, 30)))
+                row.addView(smallBtn(R.drawable.ic_chevron_down, "Move down", index < engines.lastIndex) {
+                    prefs.moveEngine(engine.id, 1)
+                    reopen(activity, d) { showSearchEngines(activity) }
+                }, LinearLayout.LayoutParams(Ui.dp(ctx, 30), Ui.dp(ctx, 30)))
                 if (!engine.builtIn) {
-                    row.isLongClickable = true
-                    row.setOnLongClickListener {
+                    row.addView(smallBtn(R.drawable.ic_edit, "Edit ${engine.title}", true) {
                         d.dismiss()
-                        Handler(Looper.getMainLooper()).postDelayed({
-                            Sheets.confirmDialog(
-                                activity,
-                                "Delete custom engine?",
-                                "\"${engine.title}\" will be removed. If it was selected, search falls back to DuckDuckGo.",
-                                positiveLabel = "Delete",
-                                danger = true
-                            ) {
-                                prefs.deleteCustomEngine(engine.id)
-                                Sheets.toast(ctx, "Custom engine deleted")
-                                showSearchEngines(activity)
-                            }
-                        }, 160L)
-                        true
-                    }
+                        Handler(Looper.getMainLooper()).postDelayed({ editEngineDialog(activity, engine) }, 150L)
+                    }, LinearLayout.LayoutParams(Ui.dp(ctx, 30), Ui.dp(ctx, 30)))
+                    row.addView(smallBtn(R.drawable.ic_minus, "Delete ${engine.title}", true) {
+                        Sheets.confirmDialog(
+                            ctx, "Delete “${engine.title}”?",
+                            "This removes the custom search engine. If it was active, DuckDuckGo becomes the default.",
+                            positiveLabel = "Delete", danger = true
+                        ) {
+                            val wasActive = prefs.searchEngineId == engine.id
+                            prefs.deleteCustomEngine(engine.id)
+                            if (wasActive) prefs.searchEngineId = "ddg"
+                            showSearchEngines(activity)
+                        }
+                    }, LinearLayout.LayoutParams(Ui.dp(ctx, 30), Ui.dp(ctx, 30)))
                 }
-                Controls.addRow(ctx, content, row, if (index == 0) 12 else 0)
+                row.setOnClickListener {
+                    prefs.searchEngineId = engine.id
+                    Sheets.toast(ctx, "Search engine: ${engine.title}")
+                    reopen(activity, d) { showSearchEngines(activity) }
+                }
+                content.addView(row, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
                 if (index < engines.lastIndex) content.addView(Sheets.divider(ctx))
             }
 
-            val addBtn = Sheets.pill(ctx, "Add custom search engine") {
-                d.dismiss()
-                Handler(Looper.getMainLooper()).postDelayed({ editEngineDialog(activity, null) }, 160L)
+            val configRow = Sheets.row(
+                ctx, "Search behaviour", "Suggestions: ${if (prefs.searchSuggestions) "on" else "off"} · tracking strip: ${if (prefs.stripTrackingParams) "on" else "off"}",
+                R.drawable.ic_search, Sheets.chevron(ctx)
+            ) {
+                openAfter(d) { SettingsSheets.showSearch(activity) }
             }
-            Controls.addRow(ctx, content, addBtn, 16)
+            content.addView(configRow, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = Ui.dp(ctx, 10)
+            })
         }
-        activity.menuDialog = null
+        activity.menuDialog = dialog
+        dialog.setOnDismissListener { if (activity.menuDialog === dialog) activity.menuDialog = null }
     }
 
+    /** "New Search Engine" dialog: Title, HTTPS URL template with %s, shortcut (max 16 chars, no spaces). */
     fun editEngineDialog(activity: MainActivity, existing: SearchEngine?) {
-        val prefs = Prefs.get(activity)
+        val ctx = activity
+        val prefs = Prefs.get(ctx)
         Sheets.formDialog(
-            activity,
+            ctx,
             if (existing == null) "New Search Engine" else "Edit Search Engine",
-            "Enter an HTTPS search URL. Use %s exactly once where the search terms should be inserted (most engines accept it in the query string, e.g. https://example.com/search?q=%s).",
+            "Enter a title, an HTTPS search URL template containing %s where the query goes, and a shortcut of up to 16 characters with no spaces (e.g. “ddg open web”).",
             listOf(
-                Sheets.FieldSpec("Name", existing?.title.orEmpty(), "e.g. My Search"),
+                Sheets.FieldSpec("Title", existing?.title.orEmpty(), "e.g. Wikipedia"),
                 Sheets.FieldSpec(
-                    "Search URL template",
-                    existing?.template.orEmpty(),
-                    "https://example.com/search?q=%s",
+                    "URL template (%s)", existing?.template.orEmpty(), "https://en.wikipedia.org/w/index.php?search=%s",
                     InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
                 ),
-                Sheets.FieldSpec(
-                    "Shortcut (max 16 chars)",
-                    existing?.shortcut.orEmpty(),
-                    "e.g. ms",
-                    InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-                )
+                Sheets.FieldSpec("Shortcut (max 16, no spaces)", existing?.shortcut.orEmpty(), "wiki")
             ),
-            positiveLabel = if (existing == null) "Add engine" else "Save changes"
+            positiveLabel = if (existing == null) "Add engine" else "Save engine"
         ) { values ->
             val title = values[0].trim()
             val template = values[1].trim()
-            val shortcut = values[2].trim()
-            if (title.isEmpty()) return@formDialog "Name is required"
-            if (title.length > 40) return@formDialog "Keep the name under 40 characters"
-            if (!template.startsWith("https://", true)) return@formDialog "Only HTTPS search URLs are allowed"
-            if (template.split("%s").size - 1 != 1) return@formDialog "Template must contain %s exactly once for the search terms"
-            val probe = template.replace("%s", "test")
-            val host = runCatching { Uri.parse(probe).host }.getOrNull()
-            if (host.isNullOrBlank()) return@formDialog "Enter a valid HTTPS URL"
-            if (shortcut.isEmpty()) return@formDialog "Shortcut is required"
-            if (shortcut.length > 16) return@formDialog "Shortcut must be 16 characters or fewer"
-            if (shortcut.any { it.isWhitespace() }) return@formDialog "Shortcut cannot contain spaces"
-            val clash = prefs.allEngines().firstOrNull {
-                it.shortcut.equals(shortcut, ignoreCase = true) && it.id != existing?.id
+            val shortcut = values[2].trim().lowercase()
+            if (title.isEmpty()) return@formDialog "Title is required"
+            if (title.length > 32) return@formDialog "Keep the title under 32 characters"
+            if (!template.startsWith("https://", true)) return@formDialog "URL template must use HTTPS"
+            if (!template.contains("%s")) return@formDialog "URL template must contain %s for the query"
+            if (template.any { it.isWhitespace() }) return@formDialog "URL template cannot contain spaces"
+            if (shortcut.isNotEmpty()) {
+                if (shortcut.length > 16) return@formDialog "Shortcut must be 16 characters or fewer"
+                if (shortcut.any { it.isWhitespace() }) return@formDialog "Shortcut cannot contain spaces"
+                if (!shortcut.all { it.isLetterOrDigit() || it == '_' || it == '-' || it == '.' }) return@formDialog "Shortcut may only use letters, digits, _ - ."
+                val clash = prefs.allEngines().any { it.shortcut.equals(shortcut, true) && it.id != existing?.id }
+                if (clash) return@formDialog "That shortcut is already used by another engine"
             }
-            if (clash != null) return@formDialog "Shortcut \"${clash.shortcut}\" is already used by ${clash.title}"
-            val engine = SearchEngine(
-                id = existing?.id ?: Prefs.makeId("se"),
-                title = title,
-                template = template,
-                shortcut = shortcut,
-                builtIn = false
-            )
+            val engine = if (existing == null) {
+                SearchEngine(Prefs.makeId("se"), title, template, shortcut, false)
+            } else {
+                existing.copy(title = title, template = template, shortcut = shortcut)
+            }
             prefs.saveCustomEngine(engine)
-            Sheets.toast(activity, if (existing == null) "Custom engine added" else "Search engine updated")
-            Handler(Looper.getMainLooper()).postDelayed({ showSearchEngines(activity) }, 220L)
+            Sheets.toast(ctx, if (existing == null) "Added ${engine.title}" else "Saved ${engine.title}")
+            Handler(Looper.getMainLooper()).postDelayed({ showSearchEngines(activity) }, 380L)
             null
-        }
-    }
-
-    // ------------------------------------------------------------------ user agent
-
-    fun showUserAgent(activity: MainActivity) {
-        val ctx = activity
-        val tab = activity.activeTab
-        if (tab == null || tab.home) {
-            Sheets.toast(ctx, "Open a page before switching user agent")
-            return
-        }
-        val host = tab.host()
-        Sheets.simpleListDialog(
-            activity,
-            "User agent",
-            listOf(
-                "Mobile (Android)" to "Default privacy-preserving mobile identity",
-                "Desktop site" to "Request desktop layouts for ${host.ifBlank { "this site" }}",
-                "iPhone" to "Safari mobile user agent"
-            ),
-            selectedIndex = tab.uaMode.coerceIn(0, 2)
-        ) { idx ->
-            activity.setUserAgentMode(idx)
         }
     }
 
@@ -237,241 +248,326 @@ object FeatureSheets {
 
     fun showTextSizeDialog(activity: MainActivity) {
         val ctx = activity
-        val p = PaletteManager.current(ctx)
         val prefs = Prefs.get(ctx)
-        Sheets.show(activity, "Text size") { content, _ ->
-            val note = Controls.infoCard(
-                ctx,
-                "Page text zoom",
-                "Scales text on every open page without changing layout width. Pinch-to-zoom stays independent. Current value: ${prefs.fontZoom}%.",
-                R.drawable.ic_text_size
-            )
-            Controls.addRow(ctx, content, note, 4)
-
-            val previewCard = LinearLayout(ctx).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(Ui.dp(ctx, 16), Ui.dp(ctx, 14), Ui.dp(ctx, 16), Ui.dp(ctx, 14))
-                background = Ui.round(ctx, 18f, p.surface, p.line, 1f)
+        val p = PaletteManager.current(ctx)
+        var ref: BottomSheetDialog? = null
+        val dialog = Sheets.show(activity, "Text size & font") { content, d ->
+            ref = d
+            Controls.addRow(ctx, content, Controls.sliderRow(ctx, "Page text zoom", 50, 200, 5, prefs.fontZoom, { "$it%" }) {
+                prefs.fontZoom = it
+                activity.applySettingsToAllTabs(false)
+            }, 4)
+            val chips = listOf(85, 100, 115, 130, 150)
+            val row = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
+            chips.forEachIndexed { i, z ->
+                val chip = Sheets.pill(ctx, "$z%", primary = prefs.fontZoom == z) {
+                    prefs.fontZoom = z
+                    activity.applySettingsToAllTabs(false)
+                    reopen(activity, d) { showTextSizeDialog(activity) }
+                }
+                chip.textSize = 12.5f
+                chip.setPadding(Ui.dp(ctx, 4), Ui.dp(ctx, 9), Ui.dp(ctx, 4), Ui.dp(ctx, 9))
+                row.addView(chip, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    if (i > 0) marginStart = Ui.dp(ctx, 6)
+                })
             }
-            val previewTitle = Ui.text(ctx, "The quick brown fox", 16f * prefs.fontZoom / 100f, p.text, "bold")
-            val previewBody = Ui.text(
-                ctx,
-                "Open Web keeps every page readable. Adjust text size to suit your eyes, then return to any page — the change applies immediately.",
-                13f * prefs.fontZoom / 100f,
-                p.text2,
-                "regular"
-            )
-            previewBody.setLineSpacing(Ui.dp(ctx, 3).toFloat(), 1f)
-            previewCard.addView(previewTitle)
-            previewCard.addView(previewBody, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = Ui.dp(ctx, 8) })
-            Controls.addRow(ctx, content, previewCard, 14)
-
-            val sliderHolder = FrameLayout(ctx)
-            sliderHolder.addView(
-                Controls.sliderRow(ctx, "Text zoom", 50, 200, 5, prefs.fontZoom, { "$it%" }) { value ->
-                    prefs.fontZoom = value
-                    activity.applySettingsToAllTabs(reload = false)
-                    previewTitle.textSize = 16f * value / 100f
-                    previewBody.textSize = 13f * value / 100f
-                },
-                FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT)
-            )
-            Controls.addRow(ctx, content, sliderHolder, 6)
-
-            val reset = Sheets.pill(ctx, "Reset to 100%", primary = false) {
-                prefs.fontZoom = 100
-                activity.applySettingsToAllTabs(reload = false)
-                previewTitle.textSize = 16f
-                previewBody.textSize = 13f
-                Sheets.toast(ctx, "Text size reset to 100%")
-            }
-            Controls.addRow(ctx, content, reset, 14)
+            Controls.addRow(ctx, content, row, 8)
+            val label = Ui.text(ctx, "App font family", 13.5f, p.text, "semibold")
+            Controls.addRow(ctx, content, label, 14)
+            Controls.addRow(ctx, content, Controls.segmented(ctx, listOf("Jakarta", "Inter", "System", "Mono"), prefs.fontFamily) { idx ->
+                prefs.fontFamily = idx
+                activity.recreate()
+            }, 8)
+            val note = Ui.text(ctx, "Text zoom applies to every open tab immediately. Font family changes apply across the app after the screen refreshes.", 11.5f, p.hint, "medium")
+            note.setLineSpacing(Ui.dp(ctx, 2).toFloat(), 1f)
+            Controls.addRow(ctx, content, note, 10)
         }
+        activity.menuDialog = dialog
+        dialog.setOnDismissListener { if (activity.menuDialog === dialog) activity.menuDialog = null }
     }
-
-    fun showTextSettings(activity: MainActivity) = showTextSizeDialog(activity)
 
     // ------------------------------------------------------------------ translation
 
-    private val TRANSLATE_LANGS = listOf(
-        "English" to "en",
-        "हिन्दी (Hindi)" to "hi",
-        "বাংলা (Bengali)" to "bn",
-        "Español" to "es",
-        "Français" to "fr",
-        "Deutsch" to "de",
-        "Português" to "pt",
-        "Italiano" to "it",
-        "Русский" to "ru",
-        "العربية" to "ar",
-        "日本語" to "ja",
-        "한국어" to "ko",
-        "中文 (简体)" to "zh-CN",
-        "Türkçe" to "tr",
-        "Indonesia" to "id"
-    )
-
     fun translatePage(activity: MainActivity) {
-        val ctx = activity
         val tab = activity.activeTab
-        if (tab == null || tab.home || !tab.url.startsWith("https://", true)) {
-            Sheets.toast(ctx, "Open a web page to translate")
+        if (tab == null || tab.home) {
+            Sheets.toast(activity, "Open a web page to translate")
             return
         }
-        var ref: BottomSheetDialog? = null
-        val dialog = Sheets.show(activity, "Translate page") { content, d ->
-            ref = d
-            val note = Controls.infoCard(
-                ctx,
-                "Choose a language",
-                "The current page URL is opened in a Google Translate tab. Nothing is uploaded by Open Web itself; the translation request goes directly from your device over HTTPS.",
-                R.drawable.ic_translate
-            )
-            Controls.addRow(ctx, content, note, 4)
-            TRANSLATE_LANGS.forEachIndexed { index, (label, code) ->
-                val row = Sheets.row(ctx, label, code, R.drawable.ic_globe) {
-                    d.dismiss()
-                    Handler(Looper.getMainLooper()).postDelayed({ activity.openTranslate(code) }, 160L)
-                }
-                Controls.addRow(ctx, content, row, if (index == 0) 12 else 0)
-                if (index < TRANSLATE_LANGS.lastIndex) content.addView(Sheets.divider(ctx))
-            }
+        val langs = listOf(
+            "English" to "en", "हिन्दी (Hindi)" to "hi", "Español" to "es", "Français" to "fr",
+            "Deutsch" to "de", "Português" to "pt", "Русский" to "ru", "العربية" to "ar",
+            "日本語" to "ja", "中文 (简体)" to "zh-CN"
+        )
+        Sheets.simpleListDialog(activity, "Translate page", langs.map { it.first to "Translate into ${it.first}" }, -1) { idx ->
+            activity.openTranslate(langs[idx].second)
         }
-        activity.menuDialog = null
     }
 
-    fun showTranslate(activity: MainActivity) = translatePage(activity)
+    // ------------------------------------------------------------------ per-site permissions
 
-    // ------------------------------------------------------------------ per-site configuration
+    fun showSitePermissions(activity: MainActivity, host: String) {
+        val ctx = activity
+        val p = PaletteManager.current(ctx)
+        val prefs = Prefs.get(ctx)
+        val cleanHost = host.lowercase().trim()
+        var ref: BottomSheetDialog? = null
+        val dialog = Sheets.show(
+            activity,
+            "Site permissions",
+            actionLabel = "Revoke all",
+            action = {
+                prefs.revokeSitePermissions(cleanHost)
+                activity.applySettingsToAllTabs(true)
+                Sheets.toast(ctx, "All permissions revoked for $cleanHost")
+                val current = ref
+                if (current != null) reopen(activity, current) { showSitePermissions(activity, cleanHost) }
+            }
+        ) { content, d ->
+            ref = d
+            val global = if (prefs.globalPermissionPolicy == 1) "Block" else "Ask"
+            val head = Controls.infoCard(
+                ctx,
+                if (cleanHost.isBlank()) "No site selected" else cleanHost,
+                "Deny-by-default. Sensitive permissions (camera, microphone, location, clipboard, pop-ups, notifications) follow the global policy ($global) unless you set an explicit rule here. Other permissions are allowed unless blocked.",
+                R.drawable.ic_shield
+            )
+            Controls.addRow(ctx, content, head, 4)
+
+            SitePerm.ALL.forEach { key ->
+                val state = prefs.sitePerm(cleanHost, key)
+                val resolved = prefs.sitePermDecision(cleanHost, key)
+                val valueText = when (state) {
+                    SitePerm.STATE_ALLOW -> "Allow"
+                    SitePerm.STATE_BLOCK -> "Block"
+                    else -> "Default · ${SitePerm.stateLabel(resolved)}"
+                }
+                val trailing = Ui.text(ctx, valueText, 12f, if (state == SitePerm.STATE_DEFAULT) p.text2 else p.text, "semibold")
+                content.addView(Sheets.row(ctx, SitePerm.label(key), SitePerm.subtitle(key), null, trailing) {
+                    val options = listOf(
+                        "Default" to "Follow the global policy${if (key in SitePerm.SENSITIVE) " (currently $global)" else " (allowed)"}",
+                        "Allow" to "Always allow for $cleanHost",
+                        "Block" to "Always block for $cleanHost"
+                    )
+                    Sheets.simpleListDialog(activity, SitePerm.label(key), options, state) { idx ->
+                        prefs.setSitePerm(cleanHost, key, idx)
+                        activity.applySettingsToAllTabs(true)
+                        Sheets.toast(ctx, "${SitePerm.label(key)}: ${SitePerm.stateLabel(idx)} for $cleanHost")
+                        showSitePermissions(activity, cleanHost)
+                    }
+                }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+                content.addView(Sheets.divider(ctx))
+            }
+
+            val revoke = Sheets.pill(ctx, "Revoke All Permissions for This Site", primary = false) {
+                prefs.revokeSitePermissions(cleanHost)
+                activity.applySettingsToAllTabs(true)
+                Sheets.toast(ctx, "All permissions revoked for $cleanHost")
+                d.dismiss()
+            }
+            Controls.addRow(ctx, content, revoke, 14)
+            val note = Ui.text(ctx, "Changing a rule reloads the current page so WebView settings (JavaScript, cookies, desktop UA, autoplay) take effect.", 11.5f, p.hint, "medium")
+            note.setLineSpacing(Ui.dp(ctx, 2).toFloat(), 1f)
+            Controls.addRow(ctx, content, note, 10)
+        }
+        activity.menuDialog = dialog
+        dialog.setOnDismissListener { if (activity.menuDialog === dialog) activity.menuDialog = null }
+    }
+
+    // ------------------------------------------------------------------ site configuration (menu 28)
 
     fun showSiteConfig(activity: MainActivity) {
         val ctx = activity
         val tab = activity.activeTab
-        if (tab == null || tab.home || tab.url.isBlank()) {
-            Sheets.toast(ctx, "Open a web page to configure its site settings")
+        val p = PaletteManager.current(ctx)
+        val prefs = Prefs.get(ctx)
+        if (tab == null || tab.home) {
+            Sheets.toast(ctx, "Open a web page to configure it")
             return
         }
         val host = tab.host()
-        if (host.isBlank() || host == Security.LOCAL_HOST) {
-            Sheets.toast(ctx, "This local page has no site-specific settings")
+        if (host.isEmpty()) {
+            Sheets.toast(ctx, "This page has no site host")
             return
         }
-        val prefs = Prefs.get(ctx)
-        val existing = prefs.siteConfig(host) ?: SiteConfig(host)
-        var desktop = existing.desktop
-        var blockImages = existing.blockImages
-        var disableJs = existing.disableJs
+        var ref: BottomSheetDialog? = null
+        val dialog = Sheets.show(activity, host) { content, d ->
+            ref = d
+            val cfg = prefs.siteConfig(host) ?: SiteConfig(host)
+            val head = Ui.monoText(ctx, tab.url, 11.5f, p.text2)
+            head.setLineSpacing(Ui.dp(ctx, 2).toFloat(), 1f)
+            head.setPadding(Ui.dp(ctx, 10), Ui.dp(ctx, 8), Ui.dp(ctx, 10), Ui.dp(ctx, 8))
+            head.background = Glass.drawable(ctx, 14f, p, level = 1)
+            Controls.addRow(ctx, content, head, 4)
 
-        fun apply() {
-            prefs.saveSiteConfig(SiteConfig(host, desktop, blockImages, disableJs))
-            val target = activity.activeTab ?: return
-            if (target.host() == host) {
-                target.uaMode = if (desktop) 1 else 0
-                activity.applyTabSettings(target)
-                target.webView.reload()
-            }
-        }
-
-        Sheets.show(activity, "Site configuration") { content, d ->
-            val note = Controls.infoCard(
-                ctx,
-                host,
-                "Overrides below apply only to this host. HTTPS-first, the tracker blocker, third-party cookie blocking and SSL error blocking are global protections and can never be disabled per site.",
-                R.drawable.ic_settings
-            )
-            Controls.addRow(ctx, content, note, 4)
-
-            val rows = listOf(
-                Controls.toggleRow(
-                    ctx, "Desktop site",
-                    "Request desktop layout and user agent for $host",
-                    desktop
-                ) {
-                    desktop = it
-                    apply()
-                },
-                Controls.toggleRow(
-                    ctx, "Block images",
-                    "Stop images on this site from loading",
-                    blockImages
-                ) {
-                    blockImages = it
-                    apply()
-                },
-                Controls.toggleRow(
-                    ctx, "Disable JavaScript",
-                    "Stronger isolation, but some sites will stop working",
-                    disableJs
-                ) {
-                    disableJs = it
-                    apply()
-                }
-            )
+            val rows = mutableListOf<View>()
+            rows.add(Sheets.row(ctx, "Site permissions", "Camera, mic, location, clipboard, pop-ups, JS, autoplay, notifications, desktop, cookies", R.drawable.ic_shield, Sheets.chevron(ctx)) {
+                openAfter(d) { showSitePermissions(activity, host) }
+            })
+            rows.add(Controls.toggleRow(ctx, "Desktop site", "Request desktop layout & user agent for $host", cfg.desktop || prefs.sitePermDecision(host, SitePerm.DESKTOP) == SitePerm.STATE_ALLOW) { on ->
+                prefs.saveSiteConfig(cfg.copy(desktop = on))
+                prefs.setSitePerm(host, SitePerm.DESKTOP, if (on) SitePerm.STATE_ALLOW else SitePerm.STATE_BLOCK)
+                tab.uaMode = if (on) 1 else 0
+                activity.applyTabSettings(tab)
+                activity.reloadActive()
+            })
+            rows.add(Controls.toggleRow(ctx, "Block images", "Save data by hiding images on $host", cfg.blockImages) { on ->
+                prefs.saveSiteConfig(cfg.copy(blockImages = on))
+                activity.applyTabSettings(tab)
+                activity.reloadActive()
+            })
+            rows.add(Controls.toggleRow(ctx, "Disable JavaScript", "Blocks all page scripts on $host", prefs.sitePermDecision(host, SitePerm.JAVASCRIPT) == SitePerm.STATE_BLOCK) { on ->
+                prefs.setSitePerm(host, SitePerm.JAVASCRIPT, if (on) SitePerm.STATE_BLOCK else SitePerm.STATE_ALLOW)
+                activity.applyTabSettings(tab)
+                activity.reloadActive()
+            })
+            rows.add(Controls.toggleRow(ctx, "Open AI tools", "Summarize or ask about this page with your own model", prefs.aiEnabled) { on ->
+                prefs.aiEnabled = on
+                if (on) openAfter(d) { activity.openAskAi() } else Sheets.toast(ctx, "Ask AI disabled")
+            })
+            Controls.addRow(ctx, content, Sheets.row(ctx, "Ask AI about this page", "Summarize, extract code / links, translate or ask a custom question", R.drawable.ic_globe, Sheets.chevron(ctx)) {
+                openAfter(d) { activity.openAskAi() }
+            }, 10)
             rows.forEachIndexed { i, row ->
-                Controls.addRow(ctx, content, row, if (i == 0) 12 else 0)
+                Controls.addRow(ctx, content, row, if (i == 0) 10 else 0)
                 if (i < rows.lastIndex) content.addView(Sheets.divider(ctx))
             }
+            Controls.addRow(ctx, content, Sheets.row(ctx, "Open site permissions in Settings", "Edit every remembered allow / block rule", R.drawable.ic_settings, Sheets.chevron(ctx)) {
+                openAfter(d) { SettingsSheets.showSecurity(activity) }
+            }, 12)
+        }
+        activity.menuDialog = dialog
+        dialog.setOnDismissListener { if (activity.menuDialog === dialog) activity.menuDialog = null }
+    }
 
-            val clear = Sheets.pill(ctx, "Reset settings for $host", primary = false) {
-                desktop = false
-                blockImages = false
-                disableJs = false
-                apply()
-                d.dismiss()
-                Sheets.toast(ctx, "Site settings cleared for $host")
+    // ------------------------------------------------------------------ biometric password vault
+
+    fun showVault(activity: MainActivity) {
+        if (Prefs.get(activity).biometricLockPasswords && Vault.biometricAvailable(activity)) {
+            Vault.requireAuth(activity, "Unlock password vault", "Confirm it's you to view saved credentials") {
+                showVaultSheet(activity)
             }
-            Controls.addRow(ctx, content, clear, 18)
+        } else {
+            showVaultSheet(activity)
         }
     }
 
-    // ------------------------------------------------------------------ settings / hub bridge
-
-    fun showSettings(activity: MainActivity) = SettingsSheets.showSettings(activity)
-
-    fun showSavePageHub(activity: MainActivity) {
+    private fun showVaultSheet(activity: MainActivity) {
         val ctx = activity
         val p = PaletteManager.current(ctx)
-        Sheets.show(activity, "Save page") { content, d ->
-            val note = Controls.infoCard(
-                ctx,
-                "Offline reading",
-                "Saved pages are stored only on this device with scripts and inline handlers stripped. Use the menu on any open page to save it instantly.",
-                R.drawable.ic_save
-            )
-            Controls.addRow(ctx, content, note, 4)
-            val actions = listOf(
-                HubAction("Save current page", "Capture the open page for offline reading", R.drawable.ic_save) { activity.saveCurrentPage() },
-                HubAction("Reader mode", "Extract a clean text-only version", R.drawable.ic_reader) { activity.readerMode() },
-                HubAction("Saved pages", "Open and manage offline pages", R.drawable.ic_tabs) { LibrarySheets.showSavedPages(activity) },
-                HubAction("View source", "Inspect the page HTML locally", R.drawable.ic_source) { activity.viewSource() }
-            )
-            actions.forEachIndexed { index, entry ->
-                val row = Sheets.row(ctx, entry.title, entry.sub, entry.icon) {
-                    d.dismiss()
-                    Handler(Looper.getMainLooper()).postDelayed({ entry.action() }, 160L)
-                }
-                Controls.addRow(ctx, content, row, if (index == 0) 12 else 0)
-                if (index < actions.lastIndex) content.addView(Sheets.divider(ctx))
+        var ref: BottomSheetDialog? = null
+        val dialog = Sheets.show(
+            activity,
+            "Password vault",
+            actionLabel = "Add",
+            action = {
+                ref?.dismiss()
+                Handler(Looper.getMainLooper()).postDelayed({ editCredentialDialog(activity, null) }, 150L)
             }
+        ) { content, d ->
+            ref = d
+            val info = Controls.infoCard(
+                ctx,
+                "Keystore-encrypted vault",
+                "Credentials are encrypted with an AES-256-GCM key held by the Android Keystore. No plaintext is written to prefs or disk, and the vault is never included in profile backups.",
+                R.drawable.ic_lock_filled
+            )
+            Controls.addRow(ctx, content, info, 4)
+
+            val list = Vault.loadCredentials(ctx)
+            if (list.isEmpty()) {
+                content.addView(
+                    Sheets.emptyState(ctx, R.drawable.ic_lock, "No saved credentials", "Store logins locally for the sites you use. Nothing is synced or uploaded."),
+                    LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+                )
+                return@show
+            }
+            list.forEachIndexed { index, cred ->
+                val dots = "•".repeat(cred.password.length.coerceAtMost(12))
+                content.addView(Sheets.row(ctx, cred.site.ifBlank { "Untitled login" }, "${cred.username} · $dots", R.drawable.ic_lock, Sheets.chevron(ctx)) {
+                    openAfter(d) { editCredentialDialog(activity, cred) }
+                })
+                if (index < list.lastIndex) content.addView(Sheets.divider(ctx))
+            }
+            val note = Ui.text(ctx, "Tap a credential to view, copy, edit or delete it.", 11.5f, p.hint, "medium")
+            Controls.addRow(ctx, content, note, 10)
         }
+        activity.menuDialog = dialog
+        dialog.setOnDismissListener { if (activity.menuDialog === dialog) activity.menuDialog = null }
     }
 
-    // ------------------------------------------------------------------ small helper
-
-    internal fun iconAction(ctx: Context, iconRes: Int, description: String, onClick: () -> Unit): ImageButton {
+    private fun editCredentialDialog(activity: MainActivity, existing: Credential?) {
+        val ctx = activity
         val p = PaletteManager.current(ctx)
-        val b = ImageButton(ctx)
-        b.setImageResource(iconRes)
-        b.setColorFilter(p.text2, PorterDuff.Mode.SRC_IN)
-        b.scaleType = ImageView.ScaleType.FIT_CENTER
-        b.background = Ui.selectableBg(ctx, true)
-        val pad = Ui.dp(ctx, 8)
-        b.setPadding(pad, pad, pad, pad)
-        b.contentDescription = description
-        b.setOnClickListener { onClick() }
-        b.layoutParams = LinearLayout.LayoutParams(Ui.dp(ctx, 36), Ui.dp(ctx, 36))
-        return b
+        val prefs = Prefs.get(ctx)
+        var ref: BottomSheetDialog? = null
+        val dialog = Sheets.show(activity, existing?.site ?: "New credential") { content, d ->
+            ref = d
+            val (siteCol, siteEdit) = Sheets.field(ctx, "Site", existing?.site.orEmpty(), "example.com")
+            Controls.addRow(ctx, content, siteCol, 4)
+            val (userCol, userEdit) = Sheets.field(ctx, "Username / email", existing?.username.orEmpty(), "you@example.com")
+            Controls.addRow(ctx, content, userCol, 10)
+            val (passCol, passEdit) = Sheets.field(
+                ctx, "Password", existing?.password.orEmpty(), "••••••••",
+                InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            )
+            Controls.addRow(ctx, content, passCol, 10)
+            val (noteCol, noteEdit) = Sheets.field(ctx, "Note (optional)", existing?.note.orEmpty(), "Recovery hints, etc.")
+            Controls.addRow(ctx, content, noteCol, 10)
+
+            val save = Sheets.pill(ctx, "Save to vault") {
+                val site = siteEdit.text.toString().trim()
+                val username = userEdit.text.toString().trim()
+                val password = passEdit.text.toString()
+                if (site.isEmpty() || username.isEmpty() || password.isEmpty()) {
+                    Sheets.toast(ctx, "Site, username and password are required")
+                    return@pill
+                }
+                val list = Vault.loadCredentials(ctx).toMutableList()
+                val updated = Credential(
+                    id = existing?.id ?: Prefs.makeId("cred"),
+                    site = site.take(120),
+                    username = username.take(160),
+                    password = password,
+                    note = noteEdit.text.toString().trim().take(400),
+                    updatedAt = System.currentTimeMillis()
+                )
+                val idx = list.indexOfFirst { it.id == updated.id }
+                if (idx >= 0) list[idx] = updated else list.add(updated)
+                Vault.saveCredentials(ctx, list)
+                Ui.hideKeyboard(passEdit)
+                Sheets.toast(ctx, "Credential encrypted in the vault")
+                d.dismiss()
+                Handler(Looper.getMainLooper()).postDelayed({ showVaultSheet(activity) }, 160L)
+            }
+            Controls.addRow(ctx, content, save, 16)
+            if (existing != null) {
+                if (prefs.biometricLockPasswords) {
+                    val reveal = Sheets.pill(ctx, "Reveal password", primary = false) {
+                        Vault.requireAuth(activity, "Reveal password", "Confirm it's you to show ${existing.site}") {
+                            passEdit.setText(existing.password)
+                            Sheets.toast(ctx, "Password revealed")
+                        }
+                    }
+                    Controls.addRow(ctx, content, reveal, 8)
+                }
+                val copy = Sheets.pill(ctx, "Copy username", primary = false) {
+                    activity.copyToClipboard(existing.username)
+                    Sheets.toast(ctx, "Username copied")
+                }
+                Controls.addRow(ctx, content, copy, 8)
+                val del = Sheets.pill(ctx, "Delete credential", primary = false) {
+                    val list = Vault.loadCredentials(ctx).filter { it.id != existing.id }
+                    Vault.saveCredentials(ctx, list)
+                    Sheets.toast(ctx, "Credential deleted")
+                    d.dismiss()
+                    Handler(Looper.getMainLooper()).postDelayed({ showVaultSheet(activity) }, 160L)
+                }
+                del.setTextColor(p.danger)
+                Controls.addRow(ctx, content, del, 8)
+            }
+        }
+        activity.menuDialog = dialog
+        dialog.setOnDismissListener { if (activity.menuDialog === dialog) activity.menuDialog = null }
     }
 }

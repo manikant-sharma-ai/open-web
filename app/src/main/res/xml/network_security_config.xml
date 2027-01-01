@@ -1,9 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
-    <!-- Hardened: cleartext HTTP is never permitted at the platform level. -->
+    <!-- Hardened: cleartext HTTP is never permitted for public hosts at the platform level. -->
     <base-config cleartextTrafficPermitted="false">
         <trust-anchors>
             <certificates src="system" />
         </trust-anchors>
     </base-config>
+    <!--
+      Explicit opt-in Local Dev Whitelist support: only loopback hosts may ever speak cleartext,
+      and only when the exact host:port was added by the user in Settings → Security & Privacy.
+      Open Web's SSRF shield still blocks every non-whitelisted loopback/private/LAN address.
+    -->
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">localhost</domain>
+        <domain includeSubdomains="false">127.0.0.1</domain>
+    </domain-config>
 </network-security-config>

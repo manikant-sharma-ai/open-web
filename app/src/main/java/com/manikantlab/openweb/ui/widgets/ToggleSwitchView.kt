@@ -1,5 +1,21 @@
 package com.manikantlab.openweb.ui.widgets
 
+/*
+ * Uiverse.io component: alexruix/silent-otter-72
+ * https://uiverse.io/alexruix/silent-otter-72
+ * MIT License — Copyright (c) Uiverse.io / alexruix
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy of this software
+ * and associated documentation files (the "Software"), to deal in the Software without
+ * restriction, including without limitation the rights to use, copy, modify, merge, publish,
+ * distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the
+ * Software is furnished to do so, subject to the following conditions: The above copyright
+ * notice and this permission notice shall be included in all copies or substantial portions of
+ * the Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND.
+ *
+ * Re-implemented natively in Kotlin for Open Web (Black & White + Liquid Glass).
+ */
+
 import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Canvas
@@ -11,12 +27,6 @@ import android.view.View
 import android.view.animation.PathInterpolator
 import com.manikantlab.openweb.ui.PaletteManager
 
-/**
- * General toggle switch: minimalist black/white pill slider with a checkmark inside the thumb.
- *
- * Micro-interaction adapted from Uiverse.io concept "silent-otter-72" by alexruix (MIT License).
- * Re-implemented natively in Kotlin Canvas.
- */
 class ToggleSwitchView @JvmOverloads constructor(
     context: Context,
     attrs: AttributeSet? = null,

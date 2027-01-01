@@ -123,13 +123,24 @@ internal object Controls {
         return row
     }
 
+    /** Glass group card container used to group settings rows. */
+    fun glassCard(ctx: Context, content: LinearLayout): LinearLayout {
+        val p = PaletteManager.current(ctx)
+        val card = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(Ui.dp(ctx, 6), Ui.dp(ctx, 6), Ui.dp(ctx, 6), Ui.dp(ctx, 6))
+            background = Glass.drawable(ctx, 20f, p, level = 1)
+        }
+        return card
+    }
+
     fun infoCard(ctx: Context, title: String?, body: String, iconRes: Int? = null): LinearLayout {
         val p = PaletteManager.current(ctx)
         val row = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.TOP
             setPadding(Ui.dp(ctx, 14), Ui.dp(ctx, 12), Ui.dp(ctx, 14), Ui.dp(ctx, 12))
-            background = Ui.round(ctx, 16f, p.surface2, p.line, 1f)
+            background = Glass.drawable(ctx, 18f, p, level = 1)
         }
         if (iconRes != null) {
             val icon = Ui.image(ctx, iconRes, p.text, 18)

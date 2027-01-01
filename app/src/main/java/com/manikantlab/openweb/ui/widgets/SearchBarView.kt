@@ -1,5 +1,21 @@
 package com.manikantlab.openweb.ui.widgets
 
+/*
+ * Uiverse.io component: satyamchaudharydev/plastic-bobcat-37
+ * https://uiverse.io/satyamchaudharydev/plastic-bobcat-37
+ * MIT License — Copyright (c) Uiverse.io / satyamchaudharydev
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy of this software
+ * and associated documentation files (the "Software"), to deal in the Software without
+ * restriction, including without limitation the rights to use, copy, modify, merge, publish,
+ * distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the
+ * Software is furnished to do so, subject to the following conditions: The above copyright
+ * notice and this permission notice shall be included in all copies or substantial portions of
+ * the Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND.
+ *
+ * Re-implemented natively in Kotlin for Open Web (Black & White + Liquid Glass).
+ */
+
 import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.PorterDuff
@@ -18,16 +34,11 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.view.animation.PathInterpolator
 import com.manikantlab.openweb.R
+import com.manikantlab.openweb.ui.Glass
+import com.manikantlab.openweb.ui.GlassBackdropView
 import com.manikantlab.openweb.ui.PaletteManager
 import com.manikantlab.openweb.ui.Ui
 
-/**
- * Search bar: pill input with a focus underline that expands from the centre and an "X" clear
- * button that appears automatically while there is text.
- *
- * Micro-interaction adapted from Uiverse.io concept "plastic-bobcat-37" by satyamchaudharydev (MIT License).
- * Re-implemented natively with Android views + property animators.
- */
 class SearchBarView @JvmOverloads constructor(
     context: Context,
     attrs: AttributeSet? = null,
@@ -47,8 +58,13 @@ class SearchBarView @JvmOverloads constructor(
     var onFocusChanged: ((Boolean) -> Unit)? = null
 
     init {
-        setBackground(Ui.round(context, 28f, palette.surface2, palette.line, 1f))
+        refreshGlassBackground(false)
+        clipToOutline = true
+        outlineProvider = Glass.roundOutline(Ui.dp(context, 28).toFloat())
+        elevation = Ui.dp(context, 3).toFloat()
         isClickable = true
+
+        addView(GlassBackdropView(context), LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
 
         val row = LinearLayout(context)
         row.orientation = LinearLayout.HORIZONTAL
@@ -166,14 +182,13 @@ class SearchBarView @JvmOverloads constructor(
             }
             start()
         }
-        setBackground(
-            Ui.round(
-                context, 28f, palette.surface2,
-                if (hasFocus) palette.accent else palette.line,
-                if (hasFocus) 1.6f else 1f
-            )
-        )
+        refreshGlassBackground(hasFocus)
         clearButton.visibility = if (editText.text.isNotEmpty()) View.VISIBLE else clearButton.visibility
+    }
+
+    private fun refreshGlassBackground(focused: Boolean) {
+        background = Glass.drawable(context, 28f, palette, level = if (focused) 1 else 0)
+        elevation = Ui.dp(context, if (focused) 8 else 3).toFloat()
     }
 
     private fun updateClearButton() {

@@ -1,5 +1,21 @@
 package com.manikantlab.openweb.ui.widgets
 
+/*
+ * Uiverse.io component: andrew-manzyk/ancient-turtle-91
+ * https://uiverse.io/andrew-manzyk/ancient-turtle-91
+ * MIT License — Copyright (c) Uiverse.io / andrew-manzyk
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy of this software
+ * and associated documentation files (the "Software"), to deal in the Software without
+ * restriction, including without limitation the rights to use, copy, modify, merge, publish,
+ * distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the
+ * Software is furnished to do so, subject to the following conditions: The above copyright
+ * notice and this permission notice shall be included in all copies or substantial portions of
+ * the Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND.
+ *
+ * Re-implemented natively in Kotlin for Open Web (Black & White + Liquid Glass).
+ */
+
 import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Canvas
@@ -13,12 +29,6 @@ import android.view.View
 import android.view.animation.PathInterpolator
 import com.manikantlab.openweb.ui.PaletteManager
 
-/**
- * Stroke checkbox: rounded square with an animated stroke checkmark that draws itself on check.
- *
- * Micro-interaction adapted from Uiverse.io concept "ancient-turtle-91" by andrew-manzyk (MIT License).
- * Re-implemented natively in Kotlin Canvas for crisp, fast rendering on Android.
- */
 class StrokeCheckboxView @JvmOverloads constructor(
     context: Context,
     attrs: AttributeSet? = null,

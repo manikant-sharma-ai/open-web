@@ -14,7 +14,7 @@ permissions:
 
 jobs:
   build-debug:
-    name: Assemble OpenWeb-v0.1.apk
+    name: Assemble OpenWeb-v0.2.apk
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -39,35 +39,37 @@ jobs:
       - name: Prepare named APK
         run: |
           ls -la app/build/outputs/apk/debug/
-          cp app/build/outputs/apk/debug/app-debug.apk OpenWeb-v0.1.apk
+          cp app/build/outputs/apk/debug/app-debug.apk OpenWeb-v0.2.apk
 
       - name: Upload debug APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: OpenWeb-v0.1-apk
+          name: OpenWeb-v0.2-apk
           path: |
             app/build/outputs/apk/debug/app-debug.apk
-            OpenWeb-v0.1.apk
+            OpenWeb-v0.2.apk
           if-no-files-found: error
           retention-days: 30
 
-      # Push to main -> rolling "latest" release carrying OpenWeb-v0.1.apk
+      # Push to main -> rolling "latest" release carrying OpenWeb-v0.2.apk
       - name: Publish / update latest GitHub Release
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
-          name: Open Web v0.1 (latest debug build)
+          name: Open Web v0.2 (latest debug build)
           tag_name: latest
           body: |
-            Open Web v0.1 — latest debug build from `main` (${{ github.sha }}).
+            Open Web v0.2 — latest debug build from `main` (${{ github.sha }}).
 
-            Download the APK below: `OpenWeb-v0.1.apk` (debug-signed, for testing).
+            Download the APK below: `OpenWeb-v0.2.apk` (debug-signed, for testing).
 
-            - Locked-on hardened security: third-party cookies blocked, built-in tracker blocker, HTTPS-first, SSL errors always cancelled, sandboxed downloads, zero telemetry.
-            - Pure black & white monochrome UI with Light / Dark / Pure AMOLED Black modes.
-            - Via-style minimalist customization + Soul-style flexible menus, search engines, shortcuts and offline saved pages.
+            - Black & White + Liquid Glass rehaul: Pure AMOLED / Dark / Light / Follow System, 0–24dp blur intensity, glass opacity, specular borders, Reduce Transparency, homepage studio, favorites grid and wallpaper effects.
+            - 7-module Settings & Virtual Access architecture: Appearance; Tabs & Gestures & Reading; Search; Security & Privacy; Downloads; AI & Dev Tools; Backup & System.
+            - Locked-ON security: HTTPS-first, SSL warnings blocked, third-party cookies blocked, EasyList-compatible ad/tracker blocker + custom rules, SSRF/local-network shield with explicit dev whitelist, deny-by-default per-site permissions, anti-fingerprint hardening, Keystore + BiometricPrompt vault, zero telemetry.
+            - App-private download sandbox with filename hardening, pause/resume/cancel, SHA-256 viewer and user-triggered export.
+            - 8 exact Uiverse.io Keep components (MIT credited): Stroke Checkbox, Sun/Moon Switch, Tiny Browser Widget Card, Expanding Search Bar, 3x3 Pulsing Square Loader, Rotating "+" New Page Button, Download→Open Morphing Pill, Minimalist Checkmark Toggle.
           make_latest: true
-          files: OpenWeb-v0.1.apk
+          files: OpenWeb-v0.2.apk
           overwrite_files: true
 
       # Version tag push (v*) -> versioned release
@@ -78,5 +80,5 @@ jobs:
           name: Open Web ${{ github.ref_name }}
           tag_name: ${{ github.ref_name }}
           generate_release_notes: true
-          files: OpenWeb-v0.1.apk
+          files: OpenWeb-v0.2.apk
           overwrite_files: true

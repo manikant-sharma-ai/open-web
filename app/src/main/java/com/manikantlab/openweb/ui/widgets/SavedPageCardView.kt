@@ -1,5 +1,21 @@
 package com.manikantlab.openweb.ui.widgets
 
+/*
+ * Uiverse.io component: arthur_6104/grumpy-pug-86
+ * https://uiverse.io/arthur_6104/grumpy-pug-86
+ * MIT License — Copyright (c) Uiverse.io / arthur_6104
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy of this software
+ * and associated documentation files (the "Software"), to deal in the Software without
+ * restriction, including without limitation the rights to use, copy, modify, merge, publish,
+ * distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the
+ * Software is furnished to do so, subject to the following conditions: The above copyright
+ * notice and this permission notice shall be included in all copies or substantial portions of
+ * the Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND.
+ *
+ * Re-implemented natively in Kotlin for Open Web (Black & White + Liquid Glass).
+ */
+
 import android.content.Context
 import android.graphics.PorterDuff
 import android.text.TextUtils
@@ -11,16 +27,10 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import com.manikantlab.openweb.R
 import com.manikantlab.openweb.data.SavedPage
+import com.manikantlab.openweb.ui.Glass
 import com.manikantlab.openweb.ui.PaletteManager
 import com.manikantlab.openweb.ui.Ui
 
-/**
- * Saved page card: compact rounded tab-header browser preview card with back/forward chevrons,
- * a pill URL bar and a functional star button.
- *
- * Micro-interaction adapted from Uiverse.io concept "grumpy-pug-86" by arthur_6104 (MIT License).
- * Re-implemented natively with Android views.
- */
 class SavedPageCardView(context: Context) : LinearLayout(context) {
 
     private val palette = PaletteManager.current(context)
@@ -39,7 +49,8 @@ class SavedPageCardView(context: Context) : LinearLayout(context) {
 
     init {
         orientation = VERTICAL
-        background = Ui.round(context, 18f, palette.surface, palette.line, 1f)
+        background = Glass.drawable(context, 20f, palette, level = 1)
+        outlineProvider = Glass.roundOutline(Ui.dp(context, 20).toFloat())
         clipToOutline = true
         isClickable = true
         isLongClickable = true
@@ -49,7 +60,7 @@ class SavedPageCardView(context: Context) : LinearLayout(context) {
         header.orientation = HORIZONTAL
         header.gravity = Gravity.CENTER_VERTICAL
         header.setPadding(Ui.dp(context, 12), Ui.dp(context, 8), Ui.dp(context, 6), Ui.dp(context, 8))
-        header.background = Ui.roundTop(context, 16f, palette.surface2)
+        header.background = Ui.roundTop(context, 16f, if (palette.isLight) 0x14000000 else 0x14FFFFFF)
         addView(header, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
 
         val back = Ui.image(context, R.drawable.ic_arrow_back, palette.hint, 15)
@@ -67,7 +78,7 @@ class SavedPageCardView(context: Context) : LinearLayout(context) {
         urlPill.includeFontPadding = false
         urlPill.setPadding(Ui.dp(context, 10), Ui.dp(context, 5), Ui.dp(context, 10), Ui.dp(context, 5))
         urlPill.background = Ui.round(context, 12f, palette.bg, palette.line, 1f)
-        Ui.font(urlPill, "medium")
+        Ui.mono(urlPill)
         header.addView(urlPill, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
 
         star = ImageButton(context)
