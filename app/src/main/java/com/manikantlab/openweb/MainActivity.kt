@@ -89,8 +89,8 @@ class MainActivity : AppCompatActivity() {
 
     internal lateinit var root: FrameLayout
     internal lateinit var column: LinearLayout
-    internal lateinit var topSlot: FrameLayout
-    internal lateinit var bottomSlot: FrameLayout
+    internal lateinit var topSlot: LinearLayout
+    internal lateinit var bottomSlot: LinearLayout
     internal lateinit var pageArea: FrameLayout
     internal lateinit var pullRefresh: PullRefreshLayout
     internal lateinit var pageContainer: FrameLayout
@@ -119,6 +119,8 @@ class MainActivity : AppCompatActivity() {
     internal var lastClosed: ClosedTab? = null
 
     internal var filePathCallback: ValueCallback<Array<Uri>>? = null
+    private var filePathCallbackTab: BrowserTab? = null
+    private val isAlive: Boolean get() = !isFinishing && !isDestroyed
     internal var tts: android.speech.tts.TextToSpeech? = null
     internal var ttsReady: Boolean = false
     internal var pendingSpeechText: String? = null
@@ -153,6 +155,7 @@ class MainActivity : AppCompatActivity() {
         var loading: Boolean = false
         var retryUrl: String? = null
         var retryTitle: String? = null
+        var sslError: Boolean = false
         var uaMode: Int = 0 // 0 = mobile, 1 = desktop, 2 = iPhone
         var lastHistoryUrl: String = ""
         var fromReader: Boolean = false
@@ -160,6 +163,10 @@ class MainActivity : AppCompatActivity() {
         var group: String = ""
         var frozen: Boolean = false
         var autoSniffShown: Boolean = false
+        var released: Boolean = false
+        /** Blocked localhost target waiting for the Error Card's one-tap "Allow localhost" action. */
+        var pendingLocalhostUrl: String? = null
+        var longPressCleanup: (() -> Unit)? = null
         val docScripts: MutableList<ScriptHandler> = mutableListOf()
 
         fun host(): String = runCatching { Uri.parse(url).host }.getOrNull()?.lowercase(Locale.US) ?: ""
@@ -207,6 +214,7 @@ class MainActivity : AppCompatActivity() {
     private val fileChooserLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         val cb = filePathCallback
         filePathCallback = null
+        filePathCallbackTab = null
         if (cb == null) return@registerForActivityResult
         val uris = mutableListOf<Uri>()
         val data = result.data
@@ -275,7 +283,9 @@ class MainActivity : AppCompatActivity() {
         applySystemBars()
 
         TrackerStats.onChange = {
-            runOnUiThread { if (::homeView.isInitialized) homeView.updateTrackerBadge() }
+            runOnUiThread {
+                if (isAlive && ::homeView.isInitialized) homeView.updateTrackerBadge()
+            }
         }
         backCallback = object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() = handleBack()
@@ -296,8 +306,11 @@ class MainActivity : AppCompatActivity() {
         val data = intent?.data ?: return
         val raw = data.toString()
         if (raw.isBlank() || raw == "about:blank") return
-        val secure = Security.httpsUpgrade(raw)
-        if (secure.startsWith("https://", true) && Security.passesSsrfShield(prefs, secure)) {
+        val secure = Security.secureUrl(prefs, raw)
+        val parts = Security.parseUrlParts(secure)
+        val https = parts?.scheme == "https"
+        val devHttp = parts?.scheme == "http" && Security.isDevAllowedUrl(prefs, secure)
+        if ((https || devHttp) && Security.passesSsrfShield(prefs, secure)) {
             if (tabs.size == 1 && tabs[0].home && activeTab == tabs[0]) {
                 navigateInActive(secure)
             } else {
@@ -332,8 +345,44 @@ class MainActivity : AppCompatActivity() {
         }
         runCatching { tts?.shutdown() }
         tts = null
-        tabs.forEach { runCatching { it.webView.stopLoading(); it.webView.destroy() } }
+        runCatching { menuDialog?.dismiss() }
+        menuDialog = null
+        cancelPendingFileChooser()
+        pendingPermissionGrant = null
+        downloadUiUpdater = null
+        val closing = tabs.toList()
+        tabs.clear()
+        activeIndex = -1
+        closing.forEach { releaseTabWebView(it) }
         super.onDestroy()
+    }
+
+    /** Releases a tab's WebView exactly once: cancels chooser/scripts/listeners, detaches, destroys. */
+    private fun releaseTabWebView(tab: BrowserTab) {
+        if (tab.released) return
+        tab.released = true
+        cancelPendingFileChooser(tab)
+        tab.longPressCleanup?.invoke()
+        tab.longPressCleanup = null
+        tab.docScripts.forEach { handler -> runCatching { handler.remove() } }
+        tab.docScripts.clear()
+        val wv = tab.webView
+        runCatching { (wv.parent as? ViewGroup)?.removeView(wv) }
+        runCatching { wv.stopLoading() }
+        runCatching { wv.setFindListener(null) }
+        runCatching { wv.setDownloadListener(null) }
+        runCatching { wv.setOnTouchListener(null) }
+        runCatching { wv.webChromeClient = WebChromeClient() }
+        runCatching { wv.webViewClient = android.webkit.WebViewClient() }
+        runCatching { wv.destroy() }
+    }
+
+    private fun cancelPendingFileChooser(tab: BrowserTab? = null) {
+        if (tab != null && filePathCallbackTab !== tab) return
+        val cb = filePathCallback
+        filePathCallback = null
+        filePathCallbackTab = null
+        runCatching { cb?.onReceiveValue(null) }
     }
 
     /** Honors the Clear Data on Exit checklist (History / Cache / Cookies / Site Storage / Open Tabs). */
@@ -389,7 +438,11 @@ class MainActivity : AppCompatActivity() {
         rootView.addView(col, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         column = col
 
-        topSlot = FrameLayout(ctx)
+        topSlot = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            clipChildren = false
+            clipToPadding = false
+        }
         col.addView(topSlot, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
 
         // ---- page area: home, pull-to-refresh WebView host, loader, find bar, fullscreen exit ----
@@ -535,7 +588,12 @@ class MainActivity : AppCompatActivity() {
         val badgeBox = FrameLayout(ctx).apply {
             background = Glass.drawable(ctx, 9f, p, level = 1)
         }
-        tabBadge = Ui.centerText(ctx, "1", 12f, p.text, "bold")
+        tabBadge = Ui.centerText(ctx, "1", 12f, p.text, "bold").apply {
+            isSingleLine = true
+            maxLines = 1
+            minimumWidth = 0
+            minimumHeight = 0
+        }
         badgeBox.addView(tabBadge, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         badgeWrap.addView(badgeBox, FrameLayout.LayoutParams(Ui.dp(ctx, 27), Ui.dp(ctx, 27), Gravity.CENTER))
         val menuButton = toolbarButton(R.drawable.ic_menu, "Menu") { MenuSheet.show(this, menuDialog) }
@@ -552,7 +610,11 @@ class MainActivity : AppCompatActivity() {
         dockShell.addView(GlassBackdropView(ctx), FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         dockShell.addView(dock, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
 
-        bottomSlot = FrameLayout(ctx)
+        bottomSlot = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            clipChildren = false
+            clipToPadding = false
+        }
         col.addView(bottomSlot, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
 
         placeAddressBar()
@@ -567,6 +629,8 @@ class MainActivity : AppCompatActivity() {
         b.setColorFilter(palette.text, android.graphics.PorterDuff.Mode.SRC_IN)
         b.scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
         b.background = Ui.selectableBg(this, true)
+        b.minimumWidth = 0
+        b.minimumHeight = 0
         val pad = Ui.dp(this, 11)
         b.setPadding(pad, pad, pad, pad)
         b.contentDescription = description
@@ -586,14 +650,22 @@ class MainActivity : AppCompatActivity() {
             fullscreenExit.background = Glass.drawable(this, 18f, p, level = 1)
             fullscreenExit.setTextColor(p.text)
         }
+        if (::addressShell.isInitialized && ::dockShell.isInitialized && ::loaderCard.isInitialized) {
+            listOf(addressShell, dockShell, loaderCard).forEach { shell ->
+                for (i in 0 until shell.childCount) {
+                    (shell.getChildAt(i) as? GlassBackdropView)?.refreshEffect()
+                }
+            }
+        }
+        if (::homeView.isInitialized) homeView.refreshGlass()
     }
 
     /** Positions the glass address pill + glass toolbar at the top or bottom per preferences. */
     internal fun placeAddressBar() {
         (addressShell.parent as? ViewGroup)?.removeView(addressShell)
         (dockShell.parent as? ViewGroup)?.removeView(dockShell)
-        val pw = FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, Ui.dp(this, 46))
-        val dw = FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
+        val pw = LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, Ui.dp(this, 46))
+        val dw = LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
         if (prefs.toolbarAtTop) {
             pw.setMargins(Ui.dp(this, 8), Ui.dp(this, 6), Ui.dp(this, 8), Ui.dp(this, 4))
             dw.setMargins(Ui.dp(this, 8), Ui.dp(this, 0), Ui.dp(this, 8), Ui.dp(this, 6))
@@ -635,10 +707,7 @@ class MainActivity : AppCompatActivity() {
 
     // ------------------------------------------------------------------ tabs & WebView engine
 
-    private fun isLocalUrl(url: String): Boolean {
-        val host = runCatching { Uri.parse(url).host }.getOrNull()?.lowercase(Locale.US)
-        return host == Security.LOCAL_HOST
-    }
+    private fun isLocalUrl(url: String): Boolean = Security.isLocalPageUrl(url)
 
     private fun siteConfigFor(url: String) = prefs.siteConfig(runCatching { Uri.parse(url).host }.getOrNull()?.lowercase(Locale.US) ?: "")
 
@@ -650,10 +719,11 @@ class MainActivity : AppCompatActivity() {
     internal fun prepareNavigationUrl(raw: String): String? {
         val s = raw.trim()
         if (s.isEmpty()) return null
-        if (s.startsWith("https://${Security.LOCAL_HOST}", true)) return s
+        if (Security.isLocalPageUrl(s)) return s
         val secure = Security.secureUrl(prefs, s)
-        val https = secure.startsWith("https://", true)
-        val devHttp = secure.startsWith("http://", true) && Security.isDevAllowedUrl(prefs, secure)
+        val parts = Security.parseUrlParts(secure) ?: return null
+        val https = parts.scheme == "https"
+        val devHttp = parts.scheme == "http" && Security.isDevAllowedUrl(prefs, secure)
         if (!https && !devHttp) return null
         if (!Security.passesSsrfShield(prefs, secure)) return null
         return if (prefs.stripTrackingParams) Security.stripTrackingParams(secure) else secure
@@ -809,41 +879,54 @@ class MainActivity : AppCompatActivity() {
 
         wv.webViewClient = object : android.webkit.WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                val req = request ?: return false
-                val uri = req.url ?: return false
-                return handleNavigation(tab, uri, req.isForMainFrame)
+                if (!isAlive) return true
+                val req = request ?: return true
+                val uri = req.url ?: return true
+                val gesture = req.hasGesture()
+                val redirect = req.isRedirect
+                return handleNavigation(tab, uri, req.isForMainFrame, gesture && !redirect)
             }
 
             @Suppress("DEPRECATION")
             override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
-                if (url == null) return false
-                return handleNavigation(tab, Uri.parse(url), true)
+                if (!isAlive) return true
+                if (url == null) return true
+                return handleNavigation(tab, Uri.parse(url), true, allowExternal = false)
             }
 
             override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+                if (tab.released) return Security.noContent()
                 return interceptRequest(tab, request)
             }
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                if (!isAlive) return
                 val startedUrl = url ?: return
                 val local = isLocalUrl(startedUrl)
                 if (!local) {
                     val prepared = prepareNavigationUrl(startedUrl)
                     if (prepared == null) {
-                        if (tab === activeTab) {
-                            tab.loading = false
-                            loadErrorPage(
-                                tab, "Blocked", "Navigation blocked",
-                                "Open Web blocked this address because it is insecure or points at a private / local-network host that is not on the Local Dev Whitelist.",
-                                startedUrl, null
-                            )
-                        }
+                        tab.home = false
+                        tab.loading = false
+                        tab.retryUrl = null
+                        tab.retryTitle = null
+                        tab.sslError = false
+                        view?.stopLoading()
+                        loadErrorPage(
+                            tab, "Blocked", "Navigation blocked",
+                            "Open Web blocked this address because it is insecure or points at a private / local-network host that is not on the Local Dev Whitelist.",
+                            startedUrl, null
+                        )
                         return
                     }
                     if (prepared != startedUrl) {
+                        tab.home = false
+                        tab.sslError = false
+                        if (tab === activeTab) updateActiveChrome()
                         view?.loadUrl(prepared)
                         return
                     }
+                    tab.sslError = false
                     val newHost = Security.firstPartyHost(prepared)
                     val hostChanged = newHost != tab.host()
                     tab.url = prepared
@@ -868,14 +951,19 @@ class MainActivity : AppCompatActivity() {
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
+                if (!isAlive) return
                 tab.loading = false
                 val pageTitle = view?.title
                 if (!pageTitle.isNullOrBlank()) tab.title = pageTitle
                 if (tab.title.isBlank()) tab.title = Security.hostOf(tab.url)
                 if (tab === activeTab) {
+                    if (!tab.home) {
+                        tab.webView.visibility = View.VISIBLE
+                        homeView.visibility = View.GONE
+                        addressBar.setUrl(tab.url)
+                    }
                     syncLoading()
                     updateNav()
-                    if (!tab.home) addressBar.setUrl(tab.url)
                 }
                 recordHistory(tab, url)
                 val finishedHost = tab.host()
@@ -888,7 +976,7 @@ class MainActivity : AppCompatActivity() {
                     if (prefs.snifferAutoShow && tab === activeTab && !tab.autoSniffShown && sniffedUrls.isNotEmpty()) {
                         tab.autoSniffShown = true
                         android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
-                            if (!isFinishing && tab === activeTab && overlayView == null) LibrarySheets.showSniffer(this@MainActivity)
+                            if (isAlive && tab === activeTab && overlayView == null) LibrarySheets.showSniffer(this@MainActivity)
                         }, 700L)
                     }
                 }
@@ -896,27 +984,34 @@ class MainActivity : AppCompatActivity() {
             }
 
             override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: android.webkit.WebResourceError?) {
+                if (!isAlive) return
                 val req = request ?: return
                 if (!req.isForMainFrame) return
                 val failedUrl = req.url?.toString() ?: return
                 if (isLocalUrl(failedUrl)) return
                 if (error?.description?.contains("ERR_ABORTED", ignoreCase = true) == true) return
+                // A cancelled TLS error owns the error card; a later generic network error must never overwrite it.
+                if (tab.sslError) return
                 tab.loading = false
                 tab.retryUrl = failedUrl
                 tab.retryTitle = tab.title
-                val msg = error?.description?.toString()?.take(160) ?: "The page could not be loaded."
-                loadErrorPage(tab, "Connection error", "This page could not be loaded", msg, failedUrl, failedUrl)
+                val code = errorCodeLabel(error)
+                loadErrorPage(tab, "Connection error", code, errorPlainCopy(error?.errorCode), failedUrl, failedUrl)
             }
 
             override fun onReceivedSslError(view: WebView?, handler: android.webkit.SslErrorHandler?, error: android.net.http.SslError?) {
                 // Non-negotiable: every TLS certificate error is cancelled, with no UI override.
                 handler?.cancel()
+                if (!isAlive) return
                 val badUrl = error?.url ?: tab.url
-                if (!isLocalUrl(badUrl) && (tab.home.not()) && tab.retryUrl == null) {
+                tab.sslError = true
+                if (!isLocalUrl(badUrl)) {
+                    view?.stopLoading()
                     tab.loading = false
                     tab.retryUrl = null
+                    tab.retryTitle = null
                     loadErrorPage(
-                        tab, "TLS blocked", "Connection is not secure",
+                        tab, "TLS blocked", sslErrorCode(error?.primaryError ?: 0),
                         "Open Web cancelled this connection because the site's SSL/TLS certificate is invalid or untrusted. Certificate warnings can never be ignored.",
                         badUrl, null
                     )
@@ -924,19 +1019,33 @@ class MainActivity : AppCompatActivity() {
             }
 
             override fun onRenderProcessGone(view: WebView?, detail: android.webkit.RenderProcessGoneDetail?): Boolean {
-                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                val crashed = detail?.didCrash() == true
+                val cleanup = Runnable {
                     val idx = tabs.indexOfFirst { it === tab }
+                    if (!isAlive) {
+                        if (idx >= 0) tabs.removeAt(idx)
+                        releaseTabWebView(tab)
+                        return@Runnable
+                    }
                     if (idx >= 0) {
-                        Sheets.toast(this@MainActivity, "The page renderer stopped. Tab closed.")
+                        Sheets.toast(
+                            this@MainActivity,
+                            if (crashed) "The page renderer crashed. Tab closed."
+                            else "The page renderer stopped. Tab closed."
+                        )
                         closeTab(idx, allowUndo = false)
+                    } else {
+                        releaseTabWebView(tab)
                     }
                 }
+                android.os.Handler(android.os.Looper.getMainLooper()).post(cleanup)
                 return true
             }
         }
 
         wv.webChromeClient = object : WebChromeClient() {
             override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                if (!isAlive) return
                 if (tab === activeTab) {
                     addressBar.setLoading(tab.loading && newProgress < 100)
                     if (newProgress >= 100 && !tab.loading) syncLoading()
@@ -944,6 +1053,7 @@ class MainActivity : AppCompatActivity() {
             }
 
             override fun onReceivedTitle(view: WebView?, title: String?) {
+                if (!isAlive) return
                 if (!title.isNullOrBlank() && tab.title != title) tab.title = title
             }
 
@@ -960,8 +1070,13 @@ class MainActivity : AppCompatActivity() {
                 filePathCallbackParam: ValueCallback<Array<Uri>>?,
                 fileChooserParams: FileChooserParams?
             ): Boolean {
-                filePathCallback?.onReceiveValue(null)
+                if (!isAlive) {
+                    runCatching { filePathCallbackParam?.onReceiveValue(null) }
+                    return false
+                }
+                runCatching { filePathCallback?.onReceiveValue(null) }
                 filePathCallback = filePathCallbackParam
+                filePathCallbackTab = tab
                 return try {
                     val intent = fileChooserParams?.createIntent() ?: Intent(Intent.ACTION_GET_CONTENT).apply {
                         addCategory(Intent.CATEGORY_OPENABLE)
@@ -970,13 +1085,13 @@ class MainActivity : AppCompatActivity() {
                     fileChooserLauncher.launch(intent)
                     true
                 } catch (t: Throwable) {
-                    filePathCallback?.onReceiveValue(null)
-                    filePathCallback = null
+                    cancelPendingFileChooser(tab)
                     false
                 }
             }
 
             override fun onCreateWindow(view: WebView?, isDialog: Boolean, isUserGesture: Boolean, resultMsg: android.os.Message?): Boolean {
+                if (!isAlive) return false
                 return handleCreateWindow(tab, isUserGesture, resultMsg)
             }
         }
@@ -1081,6 +1196,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun handleWebPermission(tab: BrowserTab, request: PermissionRequest?) {
         if (request == null) return
+        if (!isAlive) {
+            runCatching { request.deny() }
+            return
+        }
         val origin = request.origin
         val host = origin?.host?.lowercase(Locale.US) ?: tab.host()
         val resources = request.resources ?: emptyArray()
@@ -1112,6 +1231,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun handleGeolocationRequest(tab: BrowserTab, origin: String?, callback: android.webkit.GeolocationPermissions.Callback?) {
+        if (!isAlive) {
+            runCatching { callback?.invoke(origin, false, false) }
+            return
+        }
         val host = origin?.let { runCatching { Uri.parse(it).host }.getOrNull()?.lowercase(Locale.US) } ?: tab.host()
         authorizeSitePermission(host, SitePerm.LOCATION, {
             ensureAndroidPermission(Manifest.permission.ACCESS_FINE_LOCATION) { granted ->
@@ -1127,6 +1250,7 @@ class MainActivity : AppCompatActivity() {
         val decision = prefs.sitePermDecision(host, SitePerm.POPUPS)
         if (decision == SitePerm.STATE_BLOCK) return false
         fun proceed(): Boolean {
+            if (!isAlive) return false
             val newTab = createTab(activate = true)
             val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
             transport.webView = newTab.webView
@@ -1151,7 +1275,7 @@ class MainActivity : AppCompatActivity() {
         val handler = android.os.Handler(android.os.Looper.getMainLooper())
         val slop = Ui.dp(this, 12).toFloat()
         val runnable = Runnable {
-            if (!prefs.longPressContextMenu) return@Runnable
+            if (!isAlive || tab.released || !prefs.longPressContextMenu) return@Runnable
             val hit = tab.webView.hitTestResult ?: return@Runnable
             val extra = hit.extra ?: return@Runnable
             when (hit.type) {
@@ -1177,6 +1301,7 @@ class MainActivity : AppCompatActivity() {
             }
             false
         }
+        tab.longPressCleanup = { handler.removeCallbacks(runnable) }
     }
 
     private fun showLinkContextMenu(url: String) {
@@ -1300,29 +1425,49 @@ class MainActivity : AppCompatActivity() {
 
     private fun recordBlocked(host: String, url: String) {
         TrackerStats.record(applicationContext, host, url)
-        runOnUiThread { if (::homeView.isInitialized) homeView.updateTrackerBadge() }
+        runOnUiThread { if (isAlive && ::homeView.isInitialized) homeView.updateTrackerBadge() }
     }
 
-    private fun handleNavigation(tab: BrowserTab, uri: Uri, mainFrame: Boolean): Boolean {
+    private fun handleNavigation(tab: BrowserTab, uri: Uri, mainFrame: Boolean, allowExternal: Boolean): Boolean {
+        val raw = uri.toString()
         val scheme = uri.scheme?.lowercase(Locale.US) ?: return true
         if (scheme == "https" || scheme == "http") {
-            if (uri.host?.lowercase(Locale.US) == Security.LOCAL_HOST) return false
-            val raw = uri.toString()
+            if (Security.isLocalPageUrl(raw)) {
+                if (mainFrame && uri.path == LocalPages.ALLOW_LOCALHOST_PATH) {
+                    handleAllowLocalhostAction(tab)
+                    return true
+                }
+                if (mainFrame) tab.sslError = false
+                return false
+            }
             val prepared = prepareNavigationUrl(raw)
             if (prepared == null) {
                 if (mainFrame) {
+                    tab.sslError = false
+                    tab.retryUrl = null
+                    tab.retryTitle = null
+                    tab.webView.stopLoading()
                     loadErrorPage(
                         tab, "Blocked", "Navigation blocked",
                         "Open Web blocked this address. Private or local-network hosts are blocked by the SSRF shield unless explicitly whitelisted for local development, and insecure HTTP is upgraded or refused.",
-                        raw, null
+                        raw, null,
+                        allowLocalhost = Security.localhostWhitelistEntry(raw) != null
                     )
                     return true
                 }
                 return true
             }
+            // Any accepted real navigation leaves the blocked-localhost prompt behind.
+            tab.pendingLocalhostUrl = null
             if (!mainFrame) {
-                return !(prepared.startsWith("https://", true) || Security.isDevAllowedUrl(prefs, prepared))
+                val rawParts = Security.parseUrlParts(raw)
+                val allowed = rawParts != null && (
+                    rawParts.scheme == "https" ||
+                        (rawParts.scheme == "http" && Security.isDevAllowedUrl(prefs, raw))
+                    ) && Security.passesSsrfShield(prefs, raw)
+                return !allowed
             }
+            tab.sslError = false
             if (prepared != raw) {
                 tab.webView.loadUrl(prepared)
                 return true
@@ -1338,13 +1483,88 @@ class MainActivity : AppCompatActivity() {
             return false
         }
         if (scheme == "about") {
-            return uri.toString() != "about:blank"
+            return raw != "about:blank"
         }
-        if (scheme == "file" || scheme == "content" || scheme == "javascript" || scheme == "data" || scheme == "blob" || scheme == "filesystem") {
+        if (scheme == "file" || scheme == "content" || scheme == "javascript" || scheme == "data" ||
+            scheme == "blob" || scheme == "filesystem" || scheme == "intent" || scheme == "android-app" ||
+            scheme == "vbscript" || scheme == "view-source"
+        ) {
             return true
         }
+        if (scheme.isEmpty() || !Regex("^[a-z][a-z0-9+.-]*$").matches(scheme)) return true
+        // Never launch external apps from subframes, redirects or non-gesture script navigations.
+        if (!mainFrame || !allowExternal) return true
         launchExternalScheme(uri)
         return true
+    }
+
+    /**
+     * Consumes the tab-scoped pending localhost target after the user taps "Allow localhost" on the
+     * Error Card. Only an exact loopback host:port previously blocked in this tab can be added.
+     */
+    private fun handleAllowLocalhostAction(tab: BrowserTab) {
+        val target = tab.pendingLocalhostUrl
+        tab.pendingLocalhostUrl = null
+        val entry = target?.let { Security.localhostWhitelistEntry(it) }
+        if (target == null || entry == null || !prefs.addDevWhitelist(entry)) {
+            Sheets.toast(this, "No blocked localhost address is waiting to be allowed")
+            return
+        }
+        val retry = prepareNavigationUrl(target)
+        if (retry == null) {
+            Sheets.toast(this, "Could not reopen localhost:${entry.substringAfter(':')}")
+            return
+        }
+        tab.loading = true
+        tab.webView.loadUrl(retry)
+        if (tab === activeTab) {
+            addressBar.setUrl(tab.url)
+            updateActiveChrome()
+            syncLoading()
+        }
+    }
+
+    private fun errorCodeLabel(error: android.webkit.WebResourceError?): String {
+        val desc = error?.description?.toString().orEmpty()
+        Regex("ERR_[A-Z0-9_]+").find(desc)?.value?.let { return it }
+        return when (error?.errorCode) {
+            android.webkit.WebViewClient.ERROR_HOST_LOOKUP -> "ERR_NAME_NOT_RESOLVED"
+            android.webkit.WebViewClient.ERROR_CONNECT -> "ERR_CONNECTION_FAILED"
+            android.webkit.WebViewClient.ERROR_TIMEOUT -> "ERR_TIMED_OUT"
+            android.webkit.WebViewClient.ERROR_REDIRECT_LOOP -> "ERR_TOO_MANY_REDIRECTS"
+            android.webkit.WebViewClient.ERROR_UNSUPPORTED_SCHEME -> "ERR_UNSUPPORTED_SCHEME"
+            android.webkit.WebViewClient.ERROR_FAILED_SSL_HANDSHAKE -> "ERR_SSL_PROTOCOL_ERROR"
+            android.webkit.WebViewClient.ERROR_BAD_URL -> "ERR_INVALID_URL"
+            android.webkit.WebViewClient.ERROR_FILE_NOT_FOUND,
+            android.webkit.WebViewClient.ERROR_FILE -> "ERR_FILE_NOT_FOUND"
+            android.webkit.WebViewClient.ERROR_TOO_MANY_REQUESTS -> "ERR_TOO_MANY_REQUESTS"
+            android.webkit.WebViewClient.ERROR_UNSAFE_RESOURCE -> "ERR_UNSAFE_RESOURCE"
+            android.webkit.WebViewClient.ERROR_AUTHENTICATION -> "ERR_AUTHENTICATION"
+            android.webkit.WebViewClient.ERROR_PROXY_AUTHENTICATION -> "ERR_PROXY_AUTH"
+            android.webkit.WebViewClient.ERROR_IO -> "ERR_IO"
+            android.webkit.WebViewClient.ERROR_UNKNOWN -> "ERR_FAILED"
+            else -> "ERR_LOAD_FAILED"
+        }
+    }
+
+    private fun errorPlainCopy(code: Int?): String = when (code) {
+        android.webkit.WebViewClient.ERROR_HOST_LOOKUP -> "The site's address could not be found. Check the spelling and your connection."
+        android.webkit.WebViewClient.ERROR_CONNECT -> "The site refused the connection or is unreachable."
+        android.webkit.WebViewClient.ERROR_TIMEOUT -> "The site took too long to respond."
+        android.webkit.WebViewClient.ERROR_REDIRECT_LOOP -> "The site redirected too many times."
+        android.webkit.WebViewClient.ERROR_FAILED_SSL_HANDSHAKE -> "A secure connection could not be established. The site may not support HTTPS."
+        android.webkit.WebViewClient.ERROR_BAD_URL -> "That address is not valid."
+        android.webkit.WebViewClient.ERROR_UNSAFE_RESOURCE -> "This request was blocked because it could not be loaded safely."
+        else -> "This page could not be loaded. Check your connection and try again."
+    }
+
+    private fun sslErrorCode(code: Int): String = when (code) {
+        android.net.http.SslError.SSL_IDMISMATCH -> "ERR_CERT_COMMON_NAME_INVALID"
+        android.net.http.SslError.SSL_EXPIRED,
+        android.net.http.SslError.SSL_NOTYETVALID,
+        android.net.http.SslError.SSL_DATE_INVALID -> "ERR_CERT_DATE_INVALID"
+        android.net.http.SslError.SSL_UNTRUSTED -> "ERR_CERT_AUTHORITY_INVALID"
+        else -> "ERR_CERT_INVALID"
     }
 
     internal fun openExternalUrl(url: String, mime: String? = null) {
@@ -1372,6 +1592,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun launchExternalScheme(uri: Uri) {
+        val scheme = uri.scheme?.lowercase(Locale.US) ?: return
+        if (scheme.isEmpty() || !Regex("^[a-z][a-z0-9+.-]*$").matches(scheme)) return
+        if (scheme == "intent" || scheme == "android-app" || scheme == "file" || scheme == "content" ||
+            scheme == "javascript" || scheme == "data" || scheme == "blob" || scheme == "filesystem" ||
+            scheme == "vbscript" || scheme == "view-source"
+        ) return
         try {
             val intent = Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             startActivity(intent)
@@ -1384,11 +1610,13 @@ class MainActivity : AppCompatActivity() {
         val req = request ?: return null
         val uri = req.url ?: return null
         val scheme = uri.scheme?.lowercase(Locale.US) ?: return Security.noContent()
-        val host = uri.host?.lowercase(Locale.US) ?: return null
         val url = uri.toString()
-        if (scheme == "https" && host == Security.LOCAL_HOST) {
+        if (scheme != "http" && scheme != "https") return Security.noContent()
+        if (Security.isLocalPageUrl(url)) {
             return LocalPages.response(applicationContext, uri)
         }
+        val host = Security.firstPartyHost(url)
+        if (host.isEmpty()) return Security.noContent()
         val devAllowed = (scheme == "http" || scheme == "https") && Security.isDevAllowedUrl(prefs, url)
         // HTTPS-first + no cleartext: only explicitly whitelisted localhost dev servers may use http.
         if (scheme != "https" && !devAllowed) return Security.noContent()
@@ -1396,7 +1624,13 @@ class MainActivity : AppCompatActivity() {
             recordBlocked(host, url)
             return Security.noContent()
         }
-        if (Security.isBlocked(host, blocklist) || Security.matchesCustomFilter(prefs, url)) {
+        val secFetchDest = req.requestHeaders?.entries
+            ?.firstOrNull { it.key.equals("Sec-Fetch-Dest", ignoreCase = true) }?.value
+        val filterRequest = Security.FilterRequest(
+            pageHost = Security.parseUrlParts(tab.url)?.host.orEmpty(),
+            resourceType = Security.filterResourceType(url, req.isForMainFrame, secFetchDest)
+        )
+        if (Security.isBlocked(host, blocklist) || Security.matchesCustomFilter(prefs, url, filterRequest)) {
             recordBlocked(host, url)
             return Security.noContent()
         }
@@ -1419,8 +1653,18 @@ class MainActivity : AppCompatActivity() {
         return null
     }
 
-    private fun loadErrorPage(tab: BrowserTab, tag: String, title: String, message: String, url: String?, retryHref: String?) {
-        val local = LocalPages.errorUrl(tag, title, message, url, retryHref)
+    private fun loadErrorPage(
+        tab: BrowserTab,
+        tag: String,
+        title: String,
+        message: String,
+        url: String?,
+        retryHref: String?,
+        allowLocalhost: Boolean = false
+    ) {
+        if (!isAlive || tab.released) return
+        val local = LocalPages.errorUrl(tag, title, message, url, retryHref, allowLocalhost)
+        tab.pendingLocalhostUrl = if (allowLocalhost) url else null
         tab.home = false
         tab.loading = true
         tab.webView.loadUrl(local)
@@ -1459,6 +1703,7 @@ class MainActivity : AppCompatActivity() {
         tab.home = false
         tab.retryUrl = null
         tab.retryTitle = null
+        tab.sslError = false
         tab.fromReader = false
         tab.url = prepared
         tab.title = Security.hostOf(prepared)
@@ -1525,6 +1770,7 @@ class MainActivity : AppCompatActivity() {
         val retry = tab.retryUrl
         if (retry != null) {
             tab.retryUrl = null
+            tab.sslError = false
             tab.loading = true
             val prepared = prepareNavigationUrl(retry) ?: retry
             tab.url = prepared
@@ -1586,9 +1832,7 @@ class MainActivity : AppCompatActivity() {
             lastClosed = null
         }
         tabs.removeAt(index)
-        pageContainer.removeView(tab.webView)
-        runCatching { tab.webView.stopLoading() }
-        runCatching { tab.webView.destroy() }
+        releaseTabWebView(tab)
         if (tabs.isEmpty()) {
             activeIndex = -1
             createTab(incognito = false, activate = true)
@@ -1609,11 +1853,7 @@ class MainActivity : AppCompatActivity() {
     internal fun closeAllTabsAndGoHome() {
         val copy = tabs.toList()
         tabs.clear()
-        copy.forEach {
-            pageContainer.removeView(it.webView)
-            runCatching { it.webView.stopLoading() }
-            runCatching { it.webView.destroy() }
-        }
+        copy.forEach { releaseTabWebView(it) }
         activeIndex = -1
         lastClosed = null
         createTab(activate = true)
@@ -2008,8 +2248,7 @@ class MainActivity : AppCompatActivity() {
         val homeTab = if (replaceHome) tabs.firstOrNull { it.home } else null
         if (homeTab != null) {
             tabs.remove(homeTab)
-            pageContainer.removeView(homeTab.webView)
-            runCatching { homeTab.webView.destroy() }
+            releaseTabWebView(homeTab)
         }
         valid.forEach { s ->
             val local = isLocalUrl(s.url) && s.url.contains("/saved/")
@@ -2046,7 +2285,7 @@ class MainActivity : AppCompatActivity() {
         // Ask: start on home immediately, then ask whether to restore the previous session.
         createTab(activate = true)
         android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
-            if (isFinishing || isDestroyed) return@postDelayed
+            if (!isAlive) return@postDelayed
             Sheets.confirmDialog(
                 this,
                 "Restore previous tabs?",
@@ -2129,6 +2368,7 @@ class MainActivity : AppCompatActivity() {
         if (tts != null) return
         tts = android.speech.tts.TextToSpeech(this) { status ->
             runOnUiThread {
+                if (!isAlive) return@runOnUiThread
                 ttsReady = status == android.speech.tts.TextToSpeech.SUCCESS
                 if (ttsReady) {
                     runCatching { tts?.language = Locale.getDefault() }
@@ -2172,7 +2412,12 @@ class MainActivity : AppCompatActivity() {
             Sheets.toast(this, "Incognito tab opened · history and session restore are off")
         }
         if (prefs.biometricLockIncognito) {
-            Vault.requireAuth(this, "Unlock incognito", "Confirm it's you to open an incognito tab") { proceed() }
+            Vault.requireAuth(
+                this,
+                "Unlock incognito",
+                "Confirm it's you to open an incognito tab",
+                onDenied = { result -> Sheets.toast(this, Vault.authMessage(result)) }
+            ) { proceed() }
         } else {
             proceed()
         }

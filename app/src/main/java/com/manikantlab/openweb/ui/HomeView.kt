@@ -2,9 +2,6 @@ package com.manikantlab.openweb.ui
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.RenderEffect
-import android.graphics.Shader
-import android.os.Build
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
@@ -63,6 +60,9 @@ class HomeView(context: android.content.Context) : FrameLayout(context) {
         wallpaper.scaleType = ImageView.ScaleType.CENTER_CROP
         wallpaper.visibility = View.GONE
         addView(wallpaper, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        wallpaper.addOnLayoutChangeListener { _, l, t, r, b, ol, ot, or, ob ->
+            if (r - l != or - ol || b - t != ob - ot) applyWallpaper(forceDecode = false)
+        }
 
         dimmer = View(context)
         dimmer.visibility = View.GONE
@@ -170,6 +170,13 @@ class HomeView(context: android.content.Context) : FrameLayout(context) {
         updateTrackerBadge()
         refreshShortcuts()
         refreshSaved()
+        searchBar.refreshGlass()
+    }
+
+    /** Re-applies backdrop blur after appearance prefs or Reduce Transparency changes. */
+    fun refreshGlass() {
+        searchBar.refreshGlass()
+        applyWallpaper(forceDecode = false)
     }
 
     private fun applyLogo() {
@@ -212,7 +219,7 @@ class HomeView(context: android.content.Context) : FrameLayout(context) {
             if (stamp.isEmpty()) {
                 wallpaper.setImageDrawable(null)
                 wallpaper.visibility = View.GONE
-                if (Build.VERSION.SDK_INT >= 31) wallpaper.setRenderEffect(null)
+                Glass.clearBlur(wallpaper)
             } else {
                 val bmp = decodeScaled(file, 1600)
                 if (bmp != null) {
@@ -230,17 +237,15 @@ class HomeView(context: android.content.Context) : FrameLayout(context) {
             dimmer.setBackgroundColor(if (palette.isLight) 0xFFFFFFFF.toInt() else 0xFF000000.toInt())
             val dim = prefs.wallpaperDim / 100f
             dimmer.alpha = (dim * (if (palette.isLight) 0.9f else 0.92f)).coerceIn(0f, 0.92f)
-            if (Build.VERSION.SDK_INT >= 31) {
-                val blur = prefs.wallpaperBlur
-                if (blur > 0) {
-                    val radius = blur * context.resources.displayMetrics.density
-                    wallpaper.setRenderEffect(RenderEffect.createBlurEffect(radius, radius, Shader.TileMode.CLAMP))
-                } else {
-                    wallpaper.setRenderEffect(null)
-                }
+            val blur = prefs.wallpaperBlur
+            if (prefs.reduceTransparency || blur <= 0) {
+                Glass.clearBlur(wallpaper)
+            } else {
+                Glass.applyBlurRadius(wallpaper, blur * context.resources.displayMetrics.density)
             }
         } else {
             dimmer.visibility = View.GONE
+            Glass.clearBlur(wallpaper)
         }
     }
 
@@ -262,21 +267,28 @@ class HomeView(context: android.content.Context) : FrameLayout(context) {
     private fun refreshShortcuts() {
         shortcutGrid.removeAllViews()
         val shortcuts = prefs.shortcuts()
+        val columns = prefs.favColumns.coerceIn(3, 6)
+        val gutter = Ui.dp(context, 6)
+        val available = (resources.displayMetrics.widthPixels - Ui.dp(context, 40) - gutter * columns)
+            .coerceAtLeast(0)
+        val cellWidth = available / columns
+        val tileBox = minOf(Ui.dp(context, 54), (cellWidth - Ui.dp(context, 4)).coerceAtLeast(0))
+            .coerceAtLeast(Ui.dp(context, 28))
         val tiles = mutableListOf<View>()
         shortcuts.forEachIndexed { index, sc ->
             tiles.add(
                 buildTile(
                     glyph = sc.icon.ifEmpty { sc.label.take(1).uppercase() },
                     label = sc.label,
+                    boxSize = tileBox,
                     onClick = { onShortcut?.invoke(sc) },
                     onLong = { onEditShortcut?.invoke(index) }
                 )
             )
         }
         if (shortcuts.size < 12) {
-            tiles.add(buildTile("+", "Add", onClick = { onAddShortcut?.invoke() }, onLong = null))
+            tiles.add(buildTile("+", "Add", boxSize = tileBox, onClick = { onAddShortcut?.invoke() }, onLong = null))
         }
-        val columns = prefs.favColumns.coerceIn(3, 6)
         var i = 0
         while (i < tiles.size) {
             val row = LinearLayout(context)
@@ -298,7 +310,13 @@ class HomeView(context: android.content.Context) : FrameLayout(context) {
         }
     }
 
-    private fun buildTile(glyph: String, label: String, onClick: () -> Unit, onLong: (() -> Unit)?): LinearLayout {
+    private fun buildTile(
+        glyph: String,
+        label: String,
+        boxSize: Int,
+        onClick: () -> Unit,
+        onLong: (() -> Unit)?
+    ): LinearLayout {
         val tile = LinearLayout(context)
         tile.orientation = LinearLayout.VERTICAL
         tile.gravity = Gravity.CENTER_HORIZONTAL
@@ -316,14 +334,21 @@ class HomeView(context: android.content.Context) : FrameLayout(context) {
 
         val box = TextView(context)
         box.text = glyph
-        box.textSize = if (glyph == "+") 24f else 20f
+        box.textSize = when {
+            glyph == "+" -> 24f
+            boxSize < Ui.dp(context, 42) -> 16f
+            else -> 20f
+        }
         box.setTextColor(palette.text)
         box.gravity = Gravity.CENTER
         box.includeFontPadding = false
         box.isSingleLine = true
+        box.maxLines = 1
+        box.minimumWidth = 0
+        box.minimumHeight = 0
         Ui.font(box, "semibold")
         box.background = Glass.drawable(context, 17f, palette, level = 1)
-        tile.addView(box, LinearLayout.LayoutParams(Ui.dp(context, 54), Ui.dp(context, 54)))
+        tile.addView(box, LinearLayout.LayoutParams(boxSize, boxSize))
 
         val name = TextView(context)
         name.text = label

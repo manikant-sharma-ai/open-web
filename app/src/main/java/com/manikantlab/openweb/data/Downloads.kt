@@ -17,6 +17,7 @@ import java.net.URL
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Hardened, on-device download manager.
@@ -121,18 +122,32 @@ object Downloads {
         return name
     }
 
+    /** Returns a filename that collides with neither an existing file nor an in-flight `.part` file. */
     fun uniqueFile(dir: File, name: String): File {
+        fun taken(candidate: File): Boolean =
+            candidate.exists() || File(dir, candidate.name + ".part").exists()
         val direct = File(dir, name)
-        if (!direct.exists()) return direct
+        if (!taken(direct)) return direct
         val stem = name.substringBeforeLast('.', name)
         val ext = if (name.contains('.')) "." + name.substringAfterLast('.') else ""
         var i = 1
         while (i < 1000) {
             val candidate = File(dir, "$stem ($i)$ext")
-            if (!candidate.exists()) return candidate
+            if (!taken(candidate)) return candidate
             i++
         }
         return File(dir, "$stem-${System.currentTimeMillis()}$ext")
+    }
+
+    /** Resolves a single path segment inside the download sandbox; rejects traversal and separators. */
+    fun sandboxFile(dir: File, name: String): File? {
+        if (name.isEmpty() || name == "." || name == "..") return null
+        if (name.any { it == '/' || it == '\\' || it == '\u0000' || it.isISOControl() }) return null
+        return runCatching {
+            val base = dir.canonicalFile
+            val candidate = File(base, name).canonicalFile
+            if (candidate.parentFile == base) candidate else null
+        }.getOrNull()
     }
 
     fun mimeFor(name: String, serverMime: String?): String {
@@ -147,6 +162,30 @@ object Downloads {
         val s = raw.trim()
         if (!s.startsWith("https://", true) && !s.startsWith("http://", true)) return null
         return Security.httpsUpgrade(s)
+    }
+
+    /**
+     * True only for well-formed, public HTTPS download URLs. Malformed authorities fail closed,
+     * cleartext / userinfo / local pages / loopback / LAN / metadata hosts are rejected.
+     */
+    fun isAllowedDownloadUrl(raw: String): Boolean {
+        val url = httpsOnly(raw) ?: return false
+        val parts = Security.parseUrlParts(url) ?: return false
+        if (parts.scheme != "https" || parts.hasUserInfo || parts.host.isEmpty()) return false
+        if (Security.isLocalPageUrl(url) || Security.isPrivateHost(parts.host)) return false
+        return Security.passesSsrfShield(emptySet(), url)
+    }
+
+    /** Resolves a redirect Location; returns null unless it stays on a public, well-formed HTTPS URL. */
+    fun resolveRedirectUrl(currentUrl: String, location: String?): String? {
+        val loc = location?.trim().orEmpty()
+        if (loc.isEmpty()) return null
+        val base = runCatching { URL(currentUrl) }.getOrNull() ?: return null
+        val target = runCatching { URL(base, loc).toString() }.getOrNull()?.trim() ?: return null
+        if (target.any { it.isWhitespace() || it.isISOControl() }) return null
+        if (!target.startsWith("https://", true)) return null
+        if (!isAllowedDownloadUrl(target)) return null
+        return target
     }
 
     // ------------------------------------------------------------------ active job tracking
@@ -169,6 +208,18 @@ object Downloads {
     }
 
     private val jobs = ConcurrentHashMap<Long, Job>()
+    private val jobIdCounter = AtomicLong(0L)
+    private val allocationLock = Any()
+
+    /** Strictly increasing download ID even for concurrent starts within the same millisecond. */
+    internal fun nextJobId(now: Long = System.currentTimeMillis()): Long =
+        jobIdCounter.updateAndGet { prev -> if (now > prev) now else prev + 1 }
+
+    private fun reserveTarget(dir: File, baseName: String): Pair<File, File>? = synchronized(allocationLock) {
+        val target = uniqueFile(dir, baseName)
+        val part = File(dir, target.name + ".part")
+        if (runCatching { part.createNewFile() }.getOrDefault(false)) target to part else null
+    }
 
     fun jobOf(id: Long): Job? = jobs[id]
     fun activeJobs(): List<Job> = jobs.values.toList()
@@ -201,8 +252,9 @@ object Downloads {
         }
         val record = Prefs.get(context).downloads().firstOrNull { it.id == id }
         record?.let { r ->
-            runCatching { File(dir(context), r.name).delete() }
-            runCatching { File(dir(context), r.name + ".part").delete() }
+            val downloadDir = dir(context)
+            sandboxFile(downloadDir, r.name)?.let { f -> runCatching { f.delete() } }
+            sandboxFile(downloadDir, r.name + ".part")?.let { f -> runCatching { f.delete() } }
             Prefs.get(context).removeDownload(id)
         }
         job?.let { j ->
@@ -225,18 +277,19 @@ object Downloads {
         onUpdate: (record: DownloadRecord, progress: Int, state: Int, message: String?) -> Unit
     ): Boolean {
         val url = httpsOnly(rawUrl) ?: return false
-        if (Security.isPrivateUrl(url)) return false
+        if (!isAllowedDownloadUrl(url)) return false
         val baseName = sanitizeFilename(suggestedName, url) ?: return false
         val app = context.applicationContext
         val prefs = Prefs.get(app)
         val dir = dir(app)
-        val target = uniqueFile(dir, baseName)
+        val allocation = reserveTarget(dir, baseName) ?: return false
+        val target = allocation.first
+        val part = allocation.second
         val mime = mimeFor(target.name, serverMime)
-        val id = System.currentTimeMillis()
+        val id = nextJobId()
         val record = DownloadRecord(id, target.name, url, id, mime)
         prefs.addDownload(record)
 
-        val part = File(dir, target.name + ".part")
         val job = Job(id, url, target.name, part, target, record)
         jobs[id] = job
         val main = Handler(Looper.getMainLooper())
@@ -272,9 +325,8 @@ object Downloads {
                         val location = conn.getHeaderField("Location")
                         conn.disconnect()
                         if (location.isNullOrBlank() || redirects >= 5) throw IllegalStateException("Too many redirects")
-                        val next = URL(current, location).toString()
-                        if (!next.startsWith("https://", true)) throw IllegalStateException("Insecure redirect blocked")
-                        if (Security.isPrivateUrl(next)) throw IllegalStateException("Local network redirect blocked")
+                        val next = resolveRedirectUrl(current.toString(), location)
+                            ?: throw IllegalStateException("Blocked insecure, malformed or local redirect")
                         current = URL(next)
                         redirects++
                         continue
@@ -345,9 +397,8 @@ object Downloads {
     const val STATE_CANCELLED = 4
 
     fun fileFor(context: Context, record: DownloadRecord): File? {
-        val dir = dir(context)
-        val f = File(dir, record.name)
-        return if (f.exists() && f.canonicalPath.startsWith(dir.canonicalPath + File.separator)) f else null
+        val f = sandboxFile(dir(context), record.name) ?: return null
+        return if (f.exists() && f.isFile) f else null
     }
 
     fun delete(context: Context, record: DownloadRecord) {
@@ -374,7 +425,11 @@ object Downloads {
             val done = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
             resolver.update(uri, done, null, null)
             "/sdcard/Download/OpenWeb/${record.name}"
-        }.getOrNull()
+        }.getOrElse {
+            // Do not leave a pending, partially written MediaStore row behind after a failed export.
+            runCatching { resolver.delete(uri, null, null) }
+            null
+        }
     }
 
     /** Streams a sandboxed file into a user-picked SAF destination URI. */
