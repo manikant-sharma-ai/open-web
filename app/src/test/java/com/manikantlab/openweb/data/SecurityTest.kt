@@ -401,6 +401,186 @@ class SecurityTest {
     }
 
     @Test
+    fun customFilterOptionsRespectPartyDomainTypeAndMatchCase() {
+        val scriptRequest = Security.FilterRequest("news.example.com", Security.FilterResourceType.SCRIPT)
+        val imageRequest = Security.FilterRequest("news.example.com", Security.FilterResourceType.IMAGE)
+        val sameSiteScript = Security.FilterRequest("tracker.test", Security.FilterResourceType.SCRIPT)
+
+        val thirdParty = listOf("||tracker.test^\$third-party")
+        assertTrue(Security.matchesCustomRules(thirdParty, "https://tracker.test/pixel.js", request = scriptRequest))
+        assertFalse(Security.matchesCustomRules(thirdParty, "https://tracker.test/pixel.js", request = sameSiteScript))
+        assertFalse(
+            Security.matchesCustomRules(
+                thirdParty,
+                "https://tracker.test/pixel.js",
+                request = Security.FilterRequest("www.tracker.test", Security.FilterResourceType.SCRIPT)
+            )
+        )
+        // Without a request context the legacy behaviour is preserved.
+        assertTrue(Security.matchesCustomRules(thirdParty, "https://tracker.test/pixel.js"))
+
+        val firstParty = listOf("||cdn.example.com^\$~third-party")
+        assertTrue(
+            Security.matchesCustomRules(
+                firstParty,
+                "https://cdn.example.com/app.js",
+                request = Security.FilterRequest("example.com", Security.FilterResourceType.SCRIPT)
+            )
+        )
+        assertFalse(
+            Security.matchesCustomRules(
+                firstParty,
+                "https://cdn.example.com/app.js",
+                request = Security.FilterRequest("other.org", Security.FilterResourceType.SCRIPT)
+            )
+        )
+
+        val scriptOnly = listOf("||ads.example.com^\$script")
+        assertTrue(Security.matchesCustomRules(scriptOnly, "https://ads.example.com/a", request = scriptRequest))
+        assertFalse(Security.matchesCustomRules(scriptOnly, "https://ads.example.com/a", request = imageRequest))
+        assertFalse(
+            Security.matchesCustomRules(
+                scriptOnly,
+                "https://ads.example.com/a",
+                request = Security.FilterRequest("news.example.com", Security.FilterResourceType.UNKNOWN)
+            )
+        )
+        val notImage = listOf("||ads.example.com^\$~image")
+        assertTrue(Security.matchesCustomRules(notImage, "https://ads.example.com/a", request = scriptRequest))
+        assertFalse(Security.matchesCustomRules(notImage, "https://ads.example.com/a", request = imageRequest))
+        val xhrOnly = listOf("||api.example.com^\$xmlhttprequest")
+        assertTrue(
+            Security.matchesCustomRules(
+                xhrOnly,
+                "https://api.example.com/v1",
+                request = Security.FilterRequest("news.example.com", Security.FilterResourceType.XMLHTTPREQUEST)
+            )
+        )
+        assertFalse(Security.matchesCustomRules(xhrOnly, "https://api.example.com/v1", request = scriptRequest))
+
+        val scopedDomain = listOf("||tracker.test^\$domain=example.com|~sub.example.com")
+        assertTrue(
+            Security.matchesCustomRules(
+                scopedDomain,
+                "https://tracker.test/x",
+                request = Security.FilterRequest("example.com", Security.FilterResourceType.SCRIPT)
+            )
+        )
+        assertTrue(
+            Security.matchesCustomRules(
+                scopedDomain,
+                "https://tracker.test/x",
+                request = Security.FilterRequest("www.example.com", Security.FilterResourceType.SCRIPT)
+            )
+        )
+        assertFalse(
+            Security.matchesCustomRules(
+                scopedDomain,
+                "https://tracker.test/x",
+                request = Security.FilterRequest("sub.example.com", Security.FilterResourceType.SCRIPT)
+            )
+        )
+        assertFalse(
+            Security.matchesCustomRules(
+                scopedDomain,
+                "https://tracker.test/x",
+                request = Security.FilterRequest("other.org", Security.FilterResourceType.SCRIPT)
+            )
+        )
+
+        val caseRule = listOf("||cdn.example.com/Ads.js\$match-case")
+        assertTrue(
+            Security.matchesCustomRules(
+                caseRule,
+                "https://cdn.example.com/Ads.js",
+                request = Security.FilterRequest("example.com", Security.FilterResourceType.SCRIPT)
+            )
+        )
+        assertFalse(
+            Security.matchesCustomRules(
+                caseRule,
+                "https://cdn.example.com/ads.js",
+                request = Security.FilterRequest("example.com", Security.FilterResourceType.SCRIPT)
+            )
+        )
+        assertTrue(
+            Security.matchesCustomRules(
+                listOf("||cdn.example.com/Ads.js"),
+                "https://cdn.example.com/ads.js",
+                request = Security.FilterRequest("example.com", Security.FilterResourceType.SCRIPT)
+            )
+        )
+
+        // Unsupported modifiers cannot be enforced here, so the rule is skipped rather than over-blocking.
+        assertFalse(
+            Security.matchesCustomRules(
+                listOf("||example.com/x\$redirect=noopjs", "||example.com/y\$csp=script-src 'none'"),
+                "https://example.com/x",
+                request = scriptRequest
+            )
+        )
+        assertFalse(
+            Security.matchesCustomRules(
+                listOf("||example.com/x\$script,~script"),
+                "https://example.com/x",
+                request = scriptRequest
+            )
+        )
+        // Exceptions with option context only apply to matching requests.
+        val withException = listOf("||tracker.test^\$third-party", "@@||tracker.test/allowed.js\$third-party")
+        assertFalse(
+            Security.matchesCustomRules(
+                withException,
+                "https://tracker.test/allowed.js",
+                request = scriptRequest
+            )
+        )
+        assertTrue(
+            Security.matchesCustomRules(
+                withException,
+                "https://tracker.test/blocked.js",
+                request = scriptRequest
+            )
+        )
+        assertTrue(
+            Security.matchesCustomRules(
+                listOf("||tracker.test^\$domain=example.com"),
+                "https://tracker.test/x",
+                request = Security.FilterRequest("", Security.FilterResourceType.SCRIPT)
+            ).not()
+        )
+
+        assertEquals(
+            Security.FilterResourceType.DOCUMENT,
+            Security.filterResourceType("https://example.com/", true, null)
+        )
+        assertEquals(
+            Security.FilterResourceType.SCRIPT,
+            Security.filterResourceType("https://example.com/a.js", false, null)
+        )
+        assertEquals(
+            Security.FilterResourceType.IMAGE,
+            Security.filterResourceType("https://example.com/a", false, "image")
+        )
+        assertEquals(
+            Security.FilterResourceType.XMLHTTPREQUEST,
+            Security.filterResourceType("https://example.com/api", false, "empty")
+        )
+        assertEquals(
+            Security.FilterResourceType.OBJECT,
+            Security.filterResourceType("https://example.com/a", false, "embed")
+        )
+        assertEquals(
+            Security.FilterResourceType.SUBDOCUMENT,
+            Security.filterResourceType("https://example.com/frame", false, "iframe")
+        )
+        assertEquals(
+            Security.FilterResourceType.STYLESHEET,
+            Security.filterResourceType("https://example.com/a.css", false, null)
+        )
+    }
+
+    @Test
     fun hostHelpersNormalizeConsistently() {
         assertEquals("example.com", Security.hostOf("https://www.Example.com./path"))
         assertEquals("sub.example.com", Security.hostOf("https://SUB.example.com/path"))
