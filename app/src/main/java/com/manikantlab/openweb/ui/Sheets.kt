@@ -102,10 +102,12 @@ object Sheets {
         scroll.addView(content, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         root.addView(scroll, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
 
-        // Keep the sheet above gesture / 3-button navigation bars.
+        // Keep sheet content clear of the status bar / display cutout at the top and gesture /
+        // 3-button navigation bars at the bottom, including edge-to-edge Android 15 windows.
         ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
-            val bottom = insets.getInsets(WindowInsetsCompat.Type.systemBars()).bottom
-            v.setPadding(0, 0, 0, bottom)
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            val cutout = insets.getInsets(WindowInsetsCompat.Type.displayCutout())
+            v.setPadding(0, maxOf(bars.top, cutout.top), 0, bars.bottom)
             insets
         }
 
@@ -123,6 +125,7 @@ object Sheets {
             }
             dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
             applyGlassWindow(dialog)
+            ViewCompat.requestApplyInsets(root)
         }
         dialog.show()
         return dialog
