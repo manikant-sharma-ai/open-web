@@ -329,6 +329,78 @@ class SecurityTest {
     }
 
     @Test
+    fun savedHtmlSanitizerStripsActiveContentAndBypasses() {
+        assertEquals("<p>Hello</p><p>World</p>", LocalPages.sanitizeSavedHtml("<p>Hello</p><script>alert(1)</script><p>World</p>"))
+
+        val unclosed = LocalPages.sanitizeSavedHtml("<p>Before</p><script src=//evil.example/x.js>")
+        assertFalse(unclosed.contains("<script", ignoreCase = true))
+        assertFalse(unclosed.contains("evil.example"))
+
+        val jsUrl = LocalPages.sanitizeSavedHtml("<a href=\"java&#x73;cript:alert(1)\" onclick=\"alert(2)\">x</a>")
+        assertFalse(jsUrl.contains("javascript:", ignoreCase = true))
+        assertFalse(jsUrl.contains("onclick", ignoreCase = true))
+        assertTrue(jsUrl.contains("<a>x</a>"))
+
+        val entityColon = LocalPages.sanitizeSavedHtml("<a href=\"javascript&colon;alert(1)\">x</a>")
+        assertFalse(entityColon.contains("javascript", ignoreCase = true))
+        assertTrue(entityColon.contains("<a>x</a>"))
+
+        val slashBypass = LocalPages.sanitizeSavedHtml("<img/src=x/onerror=alert(1)>")
+        assertFalse(Regex("(?i)\\sonerror\\s*=").containsMatchIn(slashBypass))
+        assertTrue(slashBypass.contains("<img"))
+
+        val eventNoSpace = LocalPages.sanitizeSavedHtml("<body onload=alert(1)><img src=https://example.com/a.png onerror=alert(2)>")
+        assertFalse(Regex("(?i)\\son[a-z]+\\s*=").containsMatchIn(eventNoSpace))
+        assertTrue(eventNoSpace.contains("src=\"https://example.com/a.png\""))
+
+        val svg = LocalPages.sanitizeSavedHtml("<svg/onload=alert(1)><circle/></svg><p>ok</p>")
+        assertFalse(svg.contains("svg", ignoreCase = true))
+        assertFalse(svg.contains("onload", ignoreCase = true))
+        assertTrue(svg.contains("<p>ok</p>"))
+
+        val meta = LocalPages.sanitizeSavedHtml("<meta http-equiv=refresh content=\"0;url=https://evil.example\"><p>x</p>")
+        assertFalse(meta.contains("meta", ignoreCase = true))
+        assertFalse(meta.contains("refresh", ignoreCase = true))
+        assertTrue(meta.contains("<p>x</p>"))
+
+        val frames = LocalPages.sanitizeSavedHtml(
+            "<iframe src=https://evil.example></iframe><object data=x><param name=a value=b></object>" +
+                "<embed src=x><base href=https://evil.example/><p>kept</p>"
+        )
+        assertFalse(frames.contains("iframe", ignoreCase = true))
+        assertFalse(frames.contains("object", ignoreCase = true))
+        assertFalse(frames.contains("embed", ignoreCase = true))
+        assertFalse(frames.contains("base", ignoreCase = true))
+        assertTrue(frames.contains("<p>kept</p>"))
+
+        val data = LocalPages.sanitizeSavedHtml(
+            "<a href=\"data:text/html,<script>alert(1)</script>\">x</a>" +
+                "<img src=\"data:image/svg+xml;base64,AAA\"><img src=\"data:image/png;base64,AAA\">"
+        )
+        assertFalse(data.contains("data:text/html", ignoreCase = true))
+        assertFalse(data.contains("data:image/svg", ignoreCase = true))
+        assertTrue(data.contains("data:image/png;base64,AAA"))
+
+        val css = LocalPages.sanitizeSavedHtml(
+            "<div style=\"background:url(javascript:alert(1));color:red\" onclick=x>a</div>" +
+                "<style>@import url('https://evil.example/x.css');body{background:url(\"javascript:alert(1)\")}p>a{}</style>"
+        )
+        assertFalse(css.contains("javascript:", ignoreCase = true))
+        assertFalse(css.contains("onclick", ignoreCase = true))
+        assertFalse(css.contains("@import", ignoreCase = true))
+        assertTrue(css.contains("color:red"))
+        assertTrue(css.contains("p>a{}"))
+
+        val comments = LocalPages.sanitizeSavedHtml("<!-- <script>alert(1)</script> --><p>safe</p>")
+        assertFalse(comments.contains("script", ignoreCase = true))
+        assertTrue(comments.contains("<p>safe</p>"))
+
+        val unclosedQuote = LocalPages.sanitizeSavedHtml("<img src=\"https://example.com/a.png onerror=alert(1)><p>after</p>")
+        assertFalse(unclosedQuote.contains("onerror", ignoreCase = true))
+        assertFalse(unclosedQuote.contains("<img", ignoreCase = true))
+    }
+
+    @Test
     fun customFilterOptionsRespectPartyDomainTypeAndMatchCase() {
         val scriptRequest = Security.FilterRequest("news.example.com", Security.FilterResourceType.SCRIPT)
         val imageRequest = Security.FilterRequest("news.example.com", Security.FilterResourceType.IMAGE)
