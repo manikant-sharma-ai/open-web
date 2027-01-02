@@ -77,13 +77,16 @@ class AddressBarView @JvmOverloads constructor(
         editText.maxLines = 1
         editText.ellipsize = TextUtils.TruncateAt.END
         editText.includeFontPadding = false
+        editText.minWidth = 0
         editText.setPadding(0, 0, 0, 0)
         editText.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
         editText.imeOptions = EditorInfo.IME_ACTION_GO or EditorInfo.IME_FLAG_NO_EXTRACT_UI
         editText.setSelectAllOnFocus(true)
         Ui.mono(editText)
         editText.setTextSize(13.5f)
-        addView(editText, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
+        addView(editText, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f).apply {
+            marginEnd = Ui.dp(context, 4)
+        })
 
         reload = ImageButton(context)
         reload.scaleType = ImageView.ScaleType.FIT_CENTER

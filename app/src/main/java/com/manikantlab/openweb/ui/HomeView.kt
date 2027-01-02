@@ -267,21 +267,28 @@ class HomeView(context: android.content.Context) : FrameLayout(context) {
     private fun refreshShortcuts() {
         shortcutGrid.removeAllViews()
         val shortcuts = prefs.shortcuts()
+        val columns = prefs.favColumns.coerceIn(3, 6)
+        val gutter = Ui.dp(context, 6)
+        val available = (resources.displayMetrics.widthPixels - Ui.dp(context, 40) - gutter * columns)
+            .coerceAtLeast(0)
+        val cellWidth = available / columns
+        val tileBox = minOf(Ui.dp(context, 54), (cellWidth - Ui.dp(context, 4)).coerceAtLeast(0))
+            .coerceAtLeast(Ui.dp(context, 28))
         val tiles = mutableListOf<View>()
         shortcuts.forEachIndexed { index, sc ->
             tiles.add(
                 buildTile(
                     glyph = sc.icon.ifEmpty { sc.label.take(1).uppercase() },
                     label = sc.label,
+                    boxSize = tileBox,
                     onClick = { onShortcut?.invoke(sc) },
                     onLong = { onEditShortcut?.invoke(index) }
                 )
             )
         }
         if (shortcuts.size < 12) {
-            tiles.add(buildTile("+", "Add", onClick = { onAddShortcut?.invoke() }, onLong = null))
+            tiles.add(buildTile("+", "Add", boxSize = tileBox, onClick = { onAddShortcut?.invoke() }, onLong = null))
         }
-        val columns = prefs.favColumns.coerceIn(3, 6)
         var i = 0
         while (i < tiles.size) {
             val row = LinearLayout(context)
@@ -303,7 +310,13 @@ class HomeView(context: android.content.Context) : FrameLayout(context) {
         }
     }
 
-    private fun buildTile(glyph: String, label: String, onClick: () -> Unit, onLong: (() -> Unit)?): LinearLayout {
+    private fun buildTile(
+        glyph: String,
+        label: String,
+        boxSize: Int,
+        onClick: () -> Unit,
+        onLong: (() -> Unit)?
+    ): LinearLayout {
         val tile = LinearLayout(context)
         tile.orientation = LinearLayout.VERTICAL
         tile.gravity = Gravity.CENTER_HORIZONTAL
@@ -321,14 +334,21 @@ class HomeView(context: android.content.Context) : FrameLayout(context) {
 
         val box = TextView(context)
         box.text = glyph
-        box.textSize = if (glyph == "+") 24f else 20f
+        box.textSize = when {
+            glyph == "+" -> 24f
+            boxSize < Ui.dp(context, 42) -> 16f
+            else -> 20f
+        }
         box.setTextColor(palette.text)
         box.gravity = Gravity.CENTER
         box.includeFontPadding = false
         box.isSingleLine = true
+        box.maxLines = 1
+        box.minimumWidth = 0
+        box.minimumHeight = 0
         Ui.font(box, "semibold")
         box.background = Glass.drawable(context, 17f, palette, level = 1)
-        tile.addView(box, LinearLayout.LayoutParams(Ui.dp(context, 54), Ui.dp(context, 54)))
+        tile.addView(box, LinearLayout.LayoutParams(boxSize, boxSize))
 
         val name = TextView(context)
         name.text = label

@@ -89,8 +89,8 @@ class MainActivity : AppCompatActivity() {
 
     internal lateinit var root: FrameLayout
     internal lateinit var column: LinearLayout
-    internal lateinit var topSlot: FrameLayout
-    internal lateinit var bottomSlot: FrameLayout
+    internal lateinit var topSlot: LinearLayout
+    internal lateinit var bottomSlot: LinearLayout
     internal lateinit var pageArea: FrameLayout
     internal lateinit var pullRefresh: PullRefreshLayout
     internal lateinit var pageContainer: FrameLayout
@@ -436,7 +436,11 @@ class MainActivity : AppCompatActivity() {
         rootView.addView(col, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         column = col
 
-        topSlot = FrameLayout(ctx)
+        topSlot = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            clipChildren = false
+            clipToPadding = false
+        }
         col.addView(topSlot, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
 
         // ---- page area: home, pull-to-refresh WebView host, loader, find bar, fullscreen exit ----
@@ -582,7 +586,12 @@ class MainActivity : AppCompatActivity() {
         val badgeBox = FrameLayout(ctx).apply {
             background = Glass.drawable(ctx, 9f, p, level = 1)
         }
-        tabBadge = Ui.centerText(ctx, "1", 12f, p.text, "bold")
+        tabBadge = Ui.centerText(ctx, "1", 12f, p.text, "bold").apply {
+            isSingleLine = true
+            maxLines = 1
+            minimumWidth = 0
+            minimumHeight = 0
+        }
         badgeBox.addView(tabBadge, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         badgeWrap.addView(badgeBox, FrameLayout.LayoutParams(Ui.dp(ctx, 27), Ui.dp(ctx, 27), Gravity.CENTER))
         val menuButton = toolbarButton(R.drawable.ic_menu, "Menu") { MenuSheet.show(this, menuDialog) }
@@ -599,7 +608,11 @@ class MainActivity : AppCompatActivity() {
         dockShell.addView(GlassBackdropView(ctx), FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         dockShell.addView(dock, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
 
-        bottomSlot = FrameLayout(ctx)
+        bottomSlot = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            clipChildren = false
+            clipToPadding = false
+        }
         col.addView(bottomSlot, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
 
         placeAddressBar()
@@ -614,6 +627,8 @@ class MainActivity : AppCompatActivity() {
         b.setColorFilter(palette.text, android.graphics.PorterDuff.Mode.SRC_IN)
         b.scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
         b.background = Ui.selectableBg(this, true)
+        b.minimumWidth = 0
+        b.minimumHeight = 0
         val pad = Ui.dp(this, 11)
         b.setPadding(pad, pad, pad, pad)
         b.contentDescription = description
@@ -647,8 +662,8 @@ class MainActivity : AppCompatActivity() {
     internal fun placeAddressBar() {
         (addressShell.parent as? ViewGroup)?.removeView(addressShell)
         (dockShell.parent as? ViewGroup)?.removeView(dockShell)
-        val pw = FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, Ui.dp(this, 46))
-        val dw = FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
+        val pw = LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, Ui.dp(this, 46))
+        val dw = LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
         if (prefs.toolbarAtTop) {
             pw.setMargins(Ui.dp(this, 8), Ui.dp(this, 6), Ui.dp(this, 8), Ui.dp(this, 4))
             dw.setMargins(Ui.dp(this, 8), Ui.dp(this, 0), Ui.dp(this, 8), Ui.dp(this, 6))
@@ -889,6 +904,7 @@ class MainActivity : AppCompatActivity() {
                 if (!local) {
                     val prepared = prepareNavigationUrl(startedUrl)
                     if (prepared == null) {
+                        tab.home = false
                         tab.loading = false
                         tab.retryUrl = null
                         tab.retryTitle = null
@@ -902,7 +918,9 @@ class MainActivity : AppCompatActivity() {
                         return
                     }
                     if (prepared != startedUrl) {
+                        tab.home = false
                         tab.sslError = false
+                        if (tab === activeTab) updateActiveChrome()
                         view?.loadUrl(prepared)
                         return
                     }
@@ -937,9 +955,13 @@ class MainActivity : AppCompatActivity() {
                 if (!pageTitle.isNullOrBlank()) tab.title = pageTitle
                 if (tab.title.isBlank()) tab.title = Security.hostOf(tab.url)
                 if (tab === activeTab) {
+                    if (!tab.home) {
+                        tab.webView.visibility = View.VISIBLE
+                        homeView.visibility = View.GONE
+                        addressBar.setUrl(tab.url)
+                    }
                     syncLoading()
                     updateNav()
-                    if (!tab.home) addressBar.setUrl(tab.url)
                 }
                 recordHistory(tab, url)
                 val finishedHost = tab.host()
@@ -1014,11 +1036,7 @@ class MainActivity : AppCompatActivity() {
                         releaseTabWebView(tab)
                     }
                 }
-                if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
-                    cleanup.run()
-                } else {
-                    android.os.Handler(android.os.Looper.getMainLooper()).post(cleanup)
-                }
+                android.os.Handler(android.os.Looper.getMainLooper()).post(cleanup)
                 return true
             }
         }

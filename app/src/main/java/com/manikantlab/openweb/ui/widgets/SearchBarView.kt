@@ -21,6 +21,7 @@ import android.content.Context
 import android.graphics.PorterDuff
 import android.text.Editable
 import android.text.InputType
+import android.text.TextUtils
 import android.text.TextWatcher
 import android.util.AttributeSet
 import android.view.Gravity
@@ -87,7 +88,9 @@ class SearchBarView @JvmOverloads constructor(
         editText.textSize = 16f
         editText.isSingleLine = true
         editText.maxLines = 1
+        editText.ellipsize = TextUtils.TruncateAt.END
         editText.includeFontPadding = false
+        editText.minWidth = 0
         editText.setPadding(0, 0, 0, 0)
         editText.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
         editText.imeOptions = EditorInfo.IME_ACTION_SEARCH or EditorInfo.IME_FLAG_NO_EXTRACT_UI
