@@ -774,9 +774,18 @@ object LocalPages {
         return notFound()
     }
 
+    /** Defense-in-depth CSP for every local page: no scripts, frames, objects, forms or base changes. */
+    private const val LOCAL_PAGE_CSP =
+        "default-src 'none'; img-src https: data:; style-src 'unsafe-inline'; font-src https: data:; " +
+            "media-src https: data:; base-uri 'none'; form-action 'none'"
+
     private fun htmlResponse(html: String): WebResourceResponse = WebResourceResponse(
         "text/html", "utf-8", 200, "OK",
-        mapOf("Cache-Control" to "no-store", "X-Content-Type-Options" to "nosniff"),
+        mapOf(
+            "Cache-Control" to "no-store",
+            "X-Content-Type-Options" to "nosniff",
+            "Content-Security-Policy" to LOCAL_PAGE_CSP
+        ),
         ByteArrayInputStream(html.toByteArray(Charsets.UTF_8))
     )
 
@@ -817,13 +826,281 @@ a.btn{background:#f5f5f5;color:#0d0d0d}
     fun errorUrl(tag: String, title: String, message: String, url: String?, retryHref: String?): String =
         store(messagePage(tag, title, message, url, retryHref))
 
-    /** Strips active content from captured HTML before it is stored as an offline page. */
+    private val DROP_WITH_CONTENT = setOf(
+        "script", "iframe", "frameset", "object", "applet", "svg", "math", "template"
+    )
+    private val DROP_VOID_TAGS = setOf("base", "link", "meta", "embed", "frame", "param")
+    private val URL_ATTRIBUTES = setOf(
+        "href", "src", "action", "formaction", "poster", "background", "cite", "data",
+        "xlink:href", "longdesc", "usemap", "manifest"
+    )
+    private val IMAGE_URL_ATTRIBUTES = setOf("src", "poster", "background")
+    private val SAFE_ATTR_NAME = Regex("^[A-Za-z_:][A-Za-z0-9_.:-]*$")
+    private val SAFE_DATA_IMAGE = Regex("^data:image/(png|jpe?g|gif|webp)[;,]")
+    private val HTML_ENTITIES = mapOf(
+        "amp" to "&", "lt" to "<", "gt" to ">", "quot" to "\"", "apos" to "'",
+        "nbsp" to "\u00A0", "colon" to ":", "semi" to ";", "sol" to "/", "bsol" to "\\",
+        "quest" to "?", "num" to "#", "percnt" to "%", "lpar" to "(", "rpar" to ")",
+        "commat" to "@", "period" to ".", "comma" to ",", "tab" to "\t", "newline" to "\n",
+        "equals" to "=", "plus" to "+", "excl" to "!", "ast" to "*", "dollar" to "$",
+        "lowbar" to "_", "hyphen" to "-", "grave" to "`", "tilde" to "~", "vert" to "|"
+    )
+
+    private class ParsedTag(val attributes: List<Pair<String, String?>>, val nextIndex: Int)
+
+    private fun parseTagAttributes(html: String, start: Int): ParsedTag? {
+        val attrs = ArrayList<Pair<String, String?>>()
+        var p = start
+        val n = html.length
+        while (p < n) {
+            while (p < n && (html[p].isWhitespace() || html[p] == '/')) p++
+            if (p >= n) return null
+            if (html[p] == '>') return ParsedTag(attrs, p + 1)
+            val nameStart = p
+            while (p < n) {
+                val c = html[p]
+                if (c.isWhitespace() || c == '=' || c == '>' || c == '/') break
+                p++
+            }
+            if (p == nameStart) {
+                p++
+                continue
+            }
+            val name = html.substring(nameStart, p)
+            var q = p
+            while (q < n && html[q].isWhitespace()) q++
+            var value: String? = null
+            if (q < n && html[q] == '=') {
+                q++
+                while (q < n && html[q].isWhitespace()) q++
+                if (q >= n) return null
+                if (html[q] == '"' || html[q] == '\'') {
+                    val quote = html[q]
+                    q++
+                    val valueStart = q
+                    while (q < n && html[q] != quote) q++
+                    if (q >= n) return null
+                    value = html.substring(valueStart, q)
+                    q++
+                } else {
+                    val valueStart = q
+                    while (q < n && !html[q].isWhitespace() && html[q] != '>') q++
+                    value = html.substring(valueStart, q)
+                }
+            }
+            attrs.add(name to value)
+            p = q
+        }
+        return null
+    }
+
+    private fun findClosingTag(html: String, from: Int, tag: String): IntArray? {
+        val needle = "</$tag"
+        var search = from
+        while (true) {
+            val idx = html.indexOf(needle, search, ignoreCase = true)
+            if (idx < 0) return null
+            val afterName = idx + needle.length
+            val c = if (afterName < html.length) html[afterName] else '>'
+            if (c == '>' || c == '/' || c.isWhitespace()) {
+                val gt = html.indexOf('>', afterName)
+                return if (gt < 0) intArrayOf(idx, html.length) else intArrayOf(idx, gt + 1)
+            }
+            search = idx + 1
+        }
+    }
+
+    private fun decodeHtmlEntities(raw: String): String {
+        if ('&' !in raw) return raw
+        val sb = StringBuilder(raw.length)
+        var i = 0
+        while (i < raw.length) {
+            val c = raw[i]
+            if (c == '&' && i + 1 < raw.length) {
+                if (raw[i + 1] == '#') {
+                    var j = i + 2
+                    val hex = j < raw.length && (raw[j] == 'x' || raw[j] == 'X')
+                    if (hex) j++
+                    val digitsStart = j
+                    while (j < raw.length) {
+                        val ch = raw[j]
+                        val ok = if (hex) ch.isDigit() || ch.lowercaseChar() in 'a'..'f' else ch.isDigit()
+                        if (!ok) break
+                        j++
+                    }
+                    if (j > digitsStart) {
+                        val cp = raw.substring(digitsStart, j).toIntOrNull(if (hex) 16 else 10)
+                        if (cp != null && cp in 0..0x10FFFF && cp !in 0xD800..0xDFFF) {
+                            sb.append(String(Character.toChars(cp)))
+                        }
+                        if (j < raw.length && raw[j] == ';') j++
+                        i = j
+                        continue
+                    }
+                } else {
+                    val semi = raw.indexOf(';', i + 1)
+                    if (semi in (i + 1)..(i + 12)) {
+                        val name = raw.substring(i + 1, semi).lowercase()
+                        val replacement = HTML_ENTITIES[name]
+                        if (replacement != null) {
+                            sb.append(replacement)
+                            i = semi + 1
+                            continue
+                        }
+                    } else {
+                        var handled = false
+                        for ((name, replacement) in HTML_ENTITIES) {
+                            if (raw.regionMatches(i + 1, name, 0, name.length, ignoreCase = true)) {
+                                sb.append(replacement)
+                                i += 1 + name.length
+                                handled = true
+                                break
+                            }
+                        }
+                        if (handled) continue
+                    }
+                }
+            }
+            sb.append(c)
+            i++
+        }
+        return sb.toString()
+    }
+
+    private fun sanitizeCss(css: String): String {
+        var s = css.replace(Regex("(?is)@import[^;]*(?:;|\\z)"), "")
+        s = s.replace(Regex("(?i)(javascript|vbscript)\\s*:"), "blocked:")
+        s = s.replace(Regex("(?i)expression\\s*\\("), "blocked(")
+        s = s.replace(Regex("(?i)(?:-moz-binding|behavior)\\s*:[^;]*;?"), "")
+        s = s.replace(Regex("(?i)data\\s*:\\s*text/html"), "blocked")
+        return s.replace("<", "")
+    }
+
+    private fun isSafeUrlValue(attrName: String, rawValue: String): Boolean {
+        val decoded = decodeHtmlEntities(rawValue)
+        val compact = buildString {
+            for (ch in decoded) {
+                if (!ch.isWhitespace() && !ch.isISOControl() && ch != '\u0000' && ch != '\uFEFF') append(ch)
+            }
+        }.lowercase()
+        if (compact.isEmpty()) return true
+        val colon = compact.indexOf(':')
+        if (colon < 0) return true
+        val firstDelimiter = compact.indexOfFirst { it == '/' || it == '?' || it == '#' }
+        if (firstDelimiter in 0 until colon) return true
+        val scheme = compact.substring(0, colon)
+        return when (scheme) {
+            "http", "https", "mailto", "tel" -> true
+            "data" -> attrName in IMAGE_URL_ATTRIBUTES && SAFE_DATA_IMAGE.containsMatchIn(compact)
+            else -> false
+        }
+    }
+
+    /**
+     * Strips active content from captured HTML before it is stored as an offline page.
+     *
+     * Removes dangerous elements together with their content (script, frames, plugins, SVG/MathML,
+     * templates), drops comments/doctypes, strips event-handler and URL-spoofing attributes, checks
+     * URL schemes after entity decoding, sanitizes inline CSS, and drops unterminated tags instead of
+     * leaving them for the HTML parser. Local pages also carry a script-free CSP header.
+     */
     fun sanitizeSavedHtml(html: String): String {
-        var out = Regex("(?is)<script[^>]*>.*?</script>").replace(html, "")
-        out = Regex("(?is)<script[^>]*/>").replace(out, "")
-        out = Regex("(?i)\\son[a-z]+\\s*=\\s*(\"[^\"]*\"|'[^']*'|[^\\s>]+)").replace(out, "")
-        out = Regex("(?i)javascript\\s*:").replace(out, "blocked:")
-        return out
+        val out = StringBuilder(html.length)
+        val n = html.length
+        var i = 0
+        while (i < n) {
+            val lt = html.indexOf('<', i)
+            if (lt < 0) {
+                out.append(html, i, n)
+                break
+            }
+            if (lt > i) out.append(html, i, lt)
+            i = lt
+            if (html.startsWith("<!--", i)) {
+                val end = html.indexOf("-->", i + 4)
+                i = if (end < 0) n else end + 3
+                continue
+            }
+            if (html.startsWith("<![CDATA[", i, ignoreCase = true)) {
+                val end = html.indexOf("]]>", i + 9)
+                i = if (end < 0) n else end + 3
+                continue
+            }
+            if (html.startsWith("<!", i) || html.startsWith("<?", i)) {
+                val end = html.indexOf('>', i + 2)
+                i = if (end < 0) n else end + 1
+                continue
+            }
+            if (html.startsWith("</", i)) {
+                var j = i + 2
+                while (j < n && (html[j].isLetterOrDigit() || html[j] == '-')) j++
+                val end = html.indexOf('>', j)
+                if (end < 0) {
+                    i = n
+                    continue
+                }
+                val tag = html.substring(i + 2, j).lowercase()
+                if (tag.isNotEmpty() && tag !in DROP_WITH_CONTENT && tag !in DROP_VOID_TAGS && tag != "style") {
+                    out.append("</").append(tag).append('>')
+                }
+                i = end + 1
+                continue
+            }
+            if (i + 1 >= n || !html[i + 1].isLetter()) {
+                out.append("&lt;")
+                i++
+                continue
+            }
+            var j = i + 1
+            while (j < n && (html[j].isLetterOrDigit() || html[j] == '-')) j++
+            val tag = html.substring(i + 1, j).lowercase()
+            val parsed = parseTagAttributes(html, j)
+            if (parsed == null) break
+            if (tag in DROP_VOID_TAGS) {
+                i = parsed.nextIndex
+                continue
+            }
+            if (tag in DROP_WITH_CONTENT) {
+                val close = findClosingTag(html, parsed.nextIndex, tag)
+                i = close?.get(1) ?: n
+                continue
+            }
+            if (tag == "style") {
+                val close = findClosingTag(html, parsed.nextIndex, "style")
+                val css = if (close == null) html.substring(parsed.nextIndex) else html.substring(parsed.nextIndex, close[0])
+                out.append("<style>").append(sanitizeCss(css)).append("</style>")
+                i = close?.get(1) ?: n
+                continue
+            }
+            out.append('<').append(tag)
+            for ((rawName, rawValue) in parsed.attributes) {
+                if (!SAFE_ATTR_NAME.matches(rawName)) continue
+                val lowerName = rawName.lowercase()
+                if (lowerName.startsWith("on")) continue
+                if (lowerName == "srcdoc" || lowerName == "srcset" || lowerName == "ping" ||
+                    lowerName == "is" || lowerName == "nonce"
+                ) continue
+                if (lowerName == "style") {
+                    if (rawValue != null) {
+                        val css = sanitizeCss(decodeHtmlEntities(rawValue))
+                        out.append(" style=\"").append(Security.escapeHtml(css)).append('"')
+                    }
+                    continue
+                }
+                if (lowerName in URL_ATTRIBUTES) {
+                    if (rawValue == null || !isSafeUrlValue(lowerName, rawValue)) continue
+                }
+                if (rawValue == null) {
+                    out.append(' ').append(lowerName)
+                } else {
+                    val value = decodeHtmlEntities(rawValue)
+                    out.append(' ').append(lowerName).append("=\"").append(Security.escapeHtml(value)).append('"')
+                }
+            }
+            out.append('>')
+            i = parsed.nextIndex
+        }
+        return out.toString()
     }
 }
 
