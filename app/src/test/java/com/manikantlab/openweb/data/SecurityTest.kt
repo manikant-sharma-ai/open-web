@@ -329,6 +329,49 @@ class SecurityTest {
     }
 
     @Test
+    fun localhostAllowEntryAndErrorCardActionAreStrict() {
+        assertEquals("localhost:8080", Security.localhostWhitelistEntry("http://localhost:8080/app"))
+        assertEquals("localhost:8443", Security.localhostWhitelistEntry("https://LOCALHOST:8443/"))
+        assertEquals("127.0.0.1:3000", Security.localhostWhitelistEntry("http://127.0.0.1:3000/path?x=1"))
+        assertEquals("127.0.0.1:4443", Security.localhostWhitelistEntry("https://127.0.0.1:4443"))
+
+        listOf(
+            "",
+            "http://localhost/",
+            "https://localhost/",
+            "http://localhost:0/",
+            "http://localhost:65536/",
+            "http://localhost:99999/",
+            "http://localhost:abc/",
+            "http://localhost:8080@evil.example/",
+            "http://user:pass@localhost:8080/",
+            "localhost:8080",
+            "http://localhost:8080.evil.example/",
+            "http://sub.localhost:8080/",
+            "http://127.0.0.2:8080/",
+            "http://192.168.1.5:8080/",
+            "http://10.0.0.1:8080/",
+            "http://169.254.169.254:80/",
+            "http://[::1]:8080/",
+            "http://[::ffff:127.0.0.1]:8080/",
+            "http://example.com:8080/",
+            "ftp://localhost:21/",
+            "javascript://localhost:8080/%0aalert(1)"
+        ).forEach { url ->
+            assertNull("Expected no allow-localhost action for: $url", Security.localhostWhitelistEntry(url))
+        }
+
+        val action = "href=\"https://openweb.local${LocalPages.ALLOW_LOCALHOST_PATH}\""
+        val withAction = LocalPages.messagePage("Blocked", "Navigation blocked", "msg", "http://localhost:8080/", null, allowLocalhost = true)
+        assertTrue(withAction.contains(action))
+        assertTrue(withAction.contains("Allow localhost"))
+        assertTrue(withAction.contains("http://localhost:8080/"))
+        val withoutAction = LocalPages.messagePage("Blocked", "Navigation blocked", "msg", "http://192.168.1.5/", null, allowLocalhost = false)
+        assertFalse(withoutAction.contains(LocalPages.ALLOW_LOCALHOST_PATH))
+        assertFalse(withoutAction.contains("Allow localhost"))
+    }
+
+    @Test
     fun savedHtmlSanitizerStripsActiveContentAndBypasses() {
         assertEquals("<p>Hello</p><p>World</p>", LocalPages.sanitizeSavedHtml("<p>Hello</p><script>alert(1)</script><p>World</p>"))
 
