@@ -599,7 +599,7 @@ internal fun MainActivity.importProfileFrom(uri: Uri) {
             val keys = prefsObj.keys()
             while (keys.hasNext()) {
                 val k = keys.next()
-                if (prefs.SECRET_KEY_PREFIXES.any { k.startsWith(it) }) continue
+                if (!Prefs.isRestorablePrefKey(k)) continue
                 when (val v = prefsObj.opt(k)) {
                     is JSONArray -> {
                         val set = mutableSetOf<String>()
