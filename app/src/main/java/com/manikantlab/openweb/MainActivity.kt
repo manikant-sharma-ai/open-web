@@ -1589,7 +1589,13 @@ class MainActivity : AppCompatActivity() {
             recordBlocked(host, url)
             return Security.noContent()
         }
-        if (Security.isBlocked(host, blocklist) || Security.matchesCustomFilter(prefs, url)) {
+        val secFetchDest = req.requestHeaders?.entries
+            ?.firstOrNull { it.key.equals("Sec-Fetch-Dest", ignoreCase = true) }?.value
+        val filterRequest = Security.FilterRequest(
+            pageHost = Security.parseUrlParts(tab.url)?.host.orEmpty(),
+            resourceType = Security.filterResourceType(url, req.isForMainFrame, secFetchDest)
+        )
+        if (Security.isBlocked(host, blocklist) || Security.matchesCustomFilter(prefs, url, filterRequest)) {
             recordBlocked(host, url)
             return Security.noContent()
         }

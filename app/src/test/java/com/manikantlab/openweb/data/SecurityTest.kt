@@ -329,6 +329,258 @@ class SecurityTest {
     }
 
     @Test
+    fun savedHtmlSanitizerStripsActiveContentAndBypasses() {
+        assertEquals("<p>Hello</p><p>World</p>", LocalPages.sanitizeSavedHtml("<p>Hello</p><script>alert(1)</script><p>World</p>"))
+
+        val unclosed = LocalPages.sanitizeSavedHtml("<p>Before</p><script src=//evil.example/x.js>")
+        assertFalse(unclosed.contains("<script", ignoreCase = true))
+        assertFalse(unclosed.contains("evil.example"))
+
+        val jsUrl = LocalPages.sanitizeSavedHtml("<a href=\"java&#x73;cript:alert(1)\" onclick=\"alert(2)\">x</a>")
+        assertFalse(jsUrl.contains("javascript:", ignoreCase = true))
+        assertFalse(jsUrl.contains("onclick", ignoreCase = true))
+        assertTrue(jsUrl.contains("<a>x</a>"))
+
+        val entityColon = LocalPages.sanitizeSavedHtml("<a href=\"javascript&colon;alert(1)\">x</a>")
+        assertFalse(entityColon.contains("javascript", ignoreCase = true))
+        assertTrue(entityColon.contains("<a>x</a>"))
+
+        val slashBypass = LocalPages.sanitizeSavedHtml("<img/src=x/onerror=alert(1)>")
+        assertFalse(Regex("(?i)\\sonerror\\s*=").containsMatchIn(slashBypass))
+        assertTrue(slashBypass.contains("<img"))
+
+        val eventNoSpace = LocalPages.sanitizeSavedHtml("<body onload=alert(1)><img src=https://example.com/a.png onerror=alert(2)>")
+        assertFalse(Regex("(?i)\\son[a-z]+\\s*=").containsMatchIn(eventNoSpace))
+        assertTrue(eventNoSpace.contains("src=\"https://example.com/a.png\""))
+
+        val svg = LocalPages.sanitizeSavedHtml("<svg/onload=alert(1)><circle/></svg><p>ok</p>")
+        assertFalse(svg.contains("svg", ignoreCase = true))
+        assertFalse(svg.contains("onload", ignoreCase = true))
+        assertTrue(svg.contains("<p>ok</p>"))
+
+        val meta = LocalPages.sanitizeSavedHtml("<meta http-equiv=refresh content=\"0;url=https://evil.example\"><p>x</p>")
+        assertFalse(meta.contains("meta", ignoreCase = true))
+        assertFalse(meta.contains("refresh", ignoreCase = true))
+        assertTrue(meta.contains("<p>x</p>"))
+
+        val frames = LocalPages.sanitizeSavedHtml(
+            "<iframe src=https://evil.example></iframe><object data=x><param name=a value=b></object>" +
+                "<embed src=x><base href=https://evil.example/><p>kept</p>"
+        )
+        assertFalse(frames.contains("iframe", ignoreCase = true))
+        assertFalse(frames.contains("object", ignoreCase = true))
+        assertFalse(frames.contains("embed", ignoreCase = true))
+        assertFalse(frames.contains("base", ignoreCase = true))
+        assertTrue(frames.contains("<p>kept</p>"))
+
+        val data = LocalPages.sanitizeSavedHtml(
+            "<a href=\"data:text/html,<script>alert(1)</script>\">x</a>" +
+                "<img src=\"data:image/svg+xml;base64,AAA\"><img src=\"data:image/png;base64,AAA\">"
+        )
+        assertFalse(data.contains("data:text/html", ignoreCase = true))
+        assertFalse(data.contains("data:image/svg", ignoreCase = true))
+        assertTrue(data.contains("data:image/png;base64,AAA"))
+
+        val css = LocalPages.sanitizeSavedHtml(
+            "<div style=\"background:url(javascript:alert(1));color:red\" onclick=x>a</div>" +
+                "<style>@import url('https://evil.example/x.css');body{background:url(\"javascript:alert(1)\")}p>a{}</style>"
+        )
+        assertFalse(css.contains("javascript:", ignoreCase = true))
+        assertFalse(css.contains("onclick", ignoreCase = true))
+        assertFalse(css.contains("@import", ignoreCase = true))
+        assertTrue(css.contains("color:red"))
+        assertTrue(css.contains("p>a{}"))
+
+        val comments = LocalPages.sanitizeSavedHtml("<!-- <script>alert(1)</script> --><p>safe</p>")
+        assertFalse(comments.contains("script", ignoreCase = true))
+        assertTrue(comments.contains("<p>safe</p>"))
+
+        val unclosedQuote = LocalPages.sanitizeSavedHtml("<img src=\"https://example.com/a.png onerror=alert(1)><p>after</p>")
+        assertFalse(unclosedQuote.contains("onerror", ignoreCase = true))
+        assertFalse(unclosedQuote.contains("<img", ignoreCase = true))
+    }
+
+    @Test
+    fun customFilterOptionsRespectPartyDomainTypeAndMatchCase() {
+        val scriptRequest = Security.FilterRequest("news.example.com", Security.FilterResourceType.SCRIPT)
+        val imageRequest = Security.FilterRequest("news.example.com", Security.FilterResourceType.IMAGE)
+        val sameSiteScript = Security.FilterRequest("tracker.test", Security.FilterResourceType.SCRIPT)
+
+        val thirdParty = listOf("||tracker.test^\$third-party")
+        assertTrue(Security.matchesCustomRules(thirdParty, "https://tracker.test/pixel.js", request = scriptRequest))
+        assertFalse(Security.matchesCustomRules(thirdParty, "https://tracker.test/pixel.js", request = sameSiteScript))
+        assertFalse(
+            Security.matchesCustomRules(
+                thirdParty,
+                "https://tracker.test/pixel.js",
+                request = Security.FilterRequest("www.tracker.test", Security.FilterResourceType.SCRIPT)
+            )
+        )
+        // Without a request context the legacy behaviour is preserved.
+        assertTrue(Security.matchesCustomRules(thirdParty, "https://tracker.test/pixel.js"))
+
+        val firstParty = listOf("||cdn.example.com^\$~third-party")
+        assertTrue(
+            Security.matchesCustomRules(
+                firstParty,
+                "https://cdn.example.com/app.js",
+                request = Security.FilterRequest("example.com", Security.FilterResourceType.SCRIPT)
+            )
+        )
+        assertFalse(
+            Security.matchesCustomRules(
+                firstParty,
+                "https://cdn.example.com/app.js",
+                request = Security.FilterRequest("other.org", Security.FilterResourceType.SCRIPT)
+            )
+        )
+
+        val scriptOnly = listOf("||ads.example.com^\$script")
+        assertTrue(Security.matchesCustomRules(scriptOnly, "https://ads.example.com/a", request = scriptRequest))
+        assertFalse(Security.matchesCustomRules(scriptOnly, "https://ads.example.com/a", request = imageRequest))
+        assertFalse(
+            Security.matchesCustomRules(
+                scriptOnly,
+                "https://ads.example.com/a",
+                request = Security.FilterRequest("news.example.com", Security.FilterResourceType.UNKNOWN)
+            )
+        )
+        val notImage = listOf("||ads.example.com^\$~image")
+        assertTrue(Security.matchesCustomRules(notImage, "https://ads.example.com/a", request = scriptRequest))
+        assertFalse(Security.matchesCustomRules(notImage, "https://ads.example.com/a", request = imageRequest))
+        val xhrOnly = listOf("||api.example.com^\$xmlhttprequest")
+        assertTrue(
+            Security.matchesCustomRules(
+                xhrOnly,
+                "https://api.example.com/v1",
+                request = Security.FilterRequest("news.example.com", Security.FilterResourceType.XMLHTTPREQUEST)
+            )
+        )
+        assertFalse(Security.matchesCustomRules(xhrOnly, "https://api.example.com/v1", request = scriptRequest))
+
+        val scopedDomain = listOf("||tracker.test^\$domain=example.com|~sub.example.com")
+        assertTrue(
+            Security.matchesCustomRules(
+                scopedDomain,
+                "https://tracker.test/x",
+                request = Security.FilterRequest("example.com", Security.FilterResourceType.SCRIPT)
+            )
+        )
+        assertTrue(
+            Security.matchesCustomRules(
+                scopedDomain,
+                "https://tracker.test/x",
+                request = Security.FilterRequest("www.example.com", Security.FilterResourceType.SCRIPT)
+            )
+        )
+        assertFalse(
+            Security.matchesCustomRules(
+                scopedDomain,
+                "https://tracker.test/x",
+                request = Security.FilterRequest("sub.example.com", Security.FilterResourceType.SCRIPT)
+            )
+        )
+        assertFalse(
+            Security.matchesCustomRules(
+                scopedDomain,
+                "https://tracker.test/x",
+                request = Security.FilterRequest("other.org", Security.FilterResourceType.SCRIPT)
+            )
+        )
+
+        val caseRule = listOf("||cdn.example.com/Ads.js\$match-case")
+        assertTrue(
+            Security.matchesCustomRules(
+                caseRule,
+                "https://cdn.example.com/Ads.js",
+                request = Security.FilterRequest("example.com", Security.FilterResourceType.SCRIPT)
+            )
+        )
+        assertFalse(
+            Security.matchesCustomRules(
+                caseRule,
+                "https://cdn.example.com/ads.js",
+                request = Security.FilterRequest("example.com", Security.FilterResourceType.SCRIPT)
+            )
+        )
+        assertTrue(
+            Security.matchesCustomRules(
+                listOf("||cdn.example.com/Ads.js"),
+                "https://cdn.example.com/ads.js",
+                request = Security.FilterRequest("example.com", Security.FilterResourceType.SCRIPT)
+            )
+        )
+
+        // Unsupported modifiers cannot be enforced here, so the rule is skipped rather than over-blocking.
+        assertFalse(
+            Security.matchesCustomRules(
+                listOf("||example.com/x\$redirect=noopjs", "||example.com/y\$csp=script-src 'none'"),
+                "https://example.com/x",
+                request = scriptRequest
+            )
+        )
+        assertFalse(
+            Security.matchesCustomRules(
+                listOf("||example.com/x\$script,~script"),
+                "https://example.com/x",
+                request = scriptRequest
+            )
+        )
+        // Exceptions with option context only apply to matching requests.
+        val withException = listOf("||tracker.test^\$third-party", "@@||tracker.test/allowed.js\$third-party")
+        assertFalse(
+            Security.matchesCustomRules(
+                withException,
+                "https://tracker.test/allowed.js",
+                request = scriptRequest
+            )
+        )
+        assertTrue(
+            Security.matchesCustomRules(
+                withException,
+                "https://tracker.test/blocked.js",
+                request = scriptRequest
+            )
+        )
+        assertTrue(
+            Security.matchesCustomRules(
+                listOf("||tracker.test^\$domain=example.com"),
+                "https://tracker.test/x",
+                request = Security.FilterRequest("", Security.FilterResourceType.SCRIPT)
+            ).not()
+        )
+
+        assertEquals(
+            Security.FilterResourceType.DOCUMENT,
+            Security.filterResourceType("https://example.com/", true, null)
+        )
+        assertEquals(
+            Security.FilterResourceType.SCRIPT,
+            Security.filterResourceType("https://example.com/a.js", false, null)
+        )
+        assertEquals(
+            Security.FilterResourceType.IMAGE,
+            Security.filterResourceType("https://example.com/a", false, "image")
+        )
+        assertEquals(
+            Security.FilterResourceType.XMLHTTPREQUEST,
+            Security.filterResourceType("https://example.com/api", false, "empty")
+        )
+        assertEquals(
+            Security.FilterResourceType.OBJECT,
+            Security.filterResourceType("https://example.com/a", false, "embed")
+        )
+        assertEquals(
+            Security.FilterResourceType.SUBDOCUMENT,
+            Security.filterResourceType("https://example.com/frame", false, "iframe")
+        )
+        assertEquals(
+            Security.FilterResourceType.STYLESHEET,
+            Security.filterResourceType("https://example.com/a.css", false, null)
+        )
+    }
+
+    @Test
     fun hostHelpersNormalizeConsistently() {
         assertEquals("example.com", Security.hostOf("https://www.Example.com./path"))
         assertEquals("sub.example.com", Security.hostOf("https://SUB.example.com/path"))
