@@ -576,7 +576,12 @@ object Security {
 
     fun passesSsrfShield(prefs: Prefs, url: String): Boolean = passesSsrfShield(prefs.devWhitelist(), url)
 
-    private fun wildcardRegex(pattern: String, anchoredStart: Boolean, anchoredEnd: Boolean): Regex? = runCatching {
+    private fun wildcardRegex(
+        pattern: String,
+        anchoredStart: Boolean,
+        anchoredEnd: Boolean,
+        ignoreCase: Boolean = true
+    ): Regex? = runCatching {
         val sb = StringBuilder()
         if (anchoredStart) sb.append("^")
         for (c in pattern) {
@@ -587,8 +592,158 @@ object Security {
             }
         }
         if (anchoredEnd) sb.append("$")
-        Regex(sb.toString(), RegexOption.IGNORE_CASE)
+        Regex(sb.toString(), if (ignoreCase) setOf(RegexOption.IGNORE_CASE) else emptySet())
     }.getOrNull()
+
+    /** Resource types used by EasyList `$` type options. */
+    enum class FilterResourceType {
+        DOCUMENT, SCRIPT, IMAGE, STYLESHEET, FONT, MEDIA, XMLHTTPREQUEST, SUBDOCUMENT, OBJECT, WEBSOCKET, PING, OTHER, UNKNOWN
+    }
+
+    /** Per-request context needed to evaluate EasyList `$third-party`, `$domain=` and type options. */
+    data class FilterRequest(
+        val pageHost: String = "",
+        val resourceType: FilterResourceType = FilterResourceType.UNKNOWN
+    )
+
+    /** Maps a WebView request (main-frame flag, Sec-Fetch-Dest, URL fallback) to a filter resource type. */
+    fun filterResourceType(url: String, isMainFrame: Boolean, secFetchDest: String?): FilterResourceType {
+        if (isMainFrame) return FilterResourceType.DOCUMENT
+        when (secFetchDest?.trim()?.lowercase()) {
+            "document" -> return FilterResourceType.SUBDOCUMENT
+            "iframe", "frame" -> return FilterResourceType.SUBDOCUMENT
+            "embed", "object" -> return FilterResourceType.OBJECT
+            "script", "worker", "sharedworker", "serviceworker" -> return FilterResourceType.SCRIPT
+            "image" -> return FilterResourceType.IMAGE
+            "style" -> return FilterResourceType.STYLESHEET
+            "font" -> return FilterResourceType.FONT
+            "video", "audio", "track" -> return FilterResourceType.MEDIA
+            "empty" -> return FilterResourceType.XMLHTTPREQUEST
+            "websocket" -> return FilterResourceType.WEBSOCKET
+        }
+        val pathEnd = url.indexOfFirst { it == '?' || it == '#' }.let { if (it < 0) url.length else it }
+        val schemeEnd = url.indexOf("://")
+        val pathStart = if (schemeEnd >= 0) url.indexOf('/', schemeEnd + 3).let { if (it < 0 || it >= pathEnd) pathEnd else it } else 0
+        val path = url.substring(pathStart, pathEnd).substringBefore('?').substringBefore('#')
+        return when (path.substringAfterLast('.', "").lowercase()) {
+            "js", "mjs", "cjs" -> FilterResourceType.SCRIPT
+            "css" -> FilterResourceType.STYLESHEET
+            "png", "jpg", "jpeg", "gif", "webp", "svg", "avif", "ico", "bmp" -> FilterResourceType.IMAGE
+            "woff", "woff2", "ttf", "otf", "eot" -> FilterResourceType.FONT
+            "mp4", "webm", "mkv", "mov", "m4v", "m3u8", "mpd", "mp3", "m4a", "ogg", "wav", "flac", "aac", "opus" ->
+                FilterResourceType.MEDIA
+            else -> FilterResourceType.OTHER
+        }
+    }
+
+    private data class ParsedFilterOptions(
+        val supported: Boolean,
+        val caseSensitive: Boolean,
+        val requiredTypes: Set<FilterResourceType>,
+        val excludedTypes: Set<FilterResourceType>,
+        val thirdParty: Boolean?,
+        val domainIncludes: List<String>,
+        val domainExcludes: List<String>
+    )
+
+    private fun filterTypeForToken(token: String): FilterResourceType? = when (token) {
+        "script" -> FilterResourceType.SCRIPT
+        "image" -> FilterResourceType.IMAGE
+        "stylesheet", "css" -> FilterResourceType.STYLESHEET
+        "font" -> FilterResourceType.FONT
+        "media" -> FilterResourceType.MEDIA
+        "object" -> FilterResourceType.OBJECT
+        "xmlhttprequest", "xhr" -> FilterResourceType.XMLHTTPREQUEST
+        "subdocument", "frame" -> FilterResourceType.SUBDOCUMENT
+        "document", "doc" -> FilterResourceType.DOCUMENT
+        "websocket" -> FilterResourceType.WEBSOCKET
+        "ping" -> FilterResourceType.PING
+        "other" -> FilterResourceType.OTHER
+        else -> null
+    }
+
+    private fun parseFilterOptions(tokens: List<String>): ParsedFilterOptions {
+        var supported = true
+        var caseSensitive = false
+        var thirdParty: Boolean? = null
+        val requiredTypes = mutableSetOf<FilterResourceType>()
+        val excludedTypes = mutableSetOf<FilterResourceType>()
+        val domainIncludes = mutableListOf<String>()
+        val domainExcludes = mutableListOf<String>()
+        for (rawToken in tokens) {
+            if (rawToken.startsWith("domain=")) {
+                val rawDomains = rawToken.removePrefix("domain=").split('|').map { it.trim() }.filter { it.isNotEmpty() }
+                if (rawDomains.isEmpty()) {
+                    supported = false
+                    continue
+                }
+                for (item in rawDomains) {
+                    val negated = item.startsWith("~")
+                    val domain = if (negated) item.removePrefix("~") else item
+                    if (!isValidHostName(domain, requireDot = false)) {
+                        supported = false
+                        continue
+                    }
+                    if (negated) domainExcludes.add(domain) else domainIncludes.add(domain)
+                }
+                continue
+            }
+            var negated = false
+            var token = rawToken
+            if (token.startsWith("~")) {
+                negated = true
+                token = token.removePrefix("~")
+            }
+            when {
+                token == "third-party" || token == "3p" -> thirdParty = !negated
+                token == "first-party" || token == "1p" -> thirdParty = negated
+                token == "match-case" -> if (negated) supported = false else caseSensitive = true
+                token == "important" || token == "all" -> if (negated) supported = false
+                else -> {
+                    val type = filterTypeForToken(token)
+                    if (type == null) {
+                        // Unsupported modifiers ($csp, $redirect, $removeparam, $header, ...) cannot be
+                        // enforced by request matching here; skip the whole rule instead of over-blocking.
+                        supported = false
+                    } else if (negated) {
+                        excludedTypes.add(type)
+                    } else {
+                        requiredTypes.add(type)
+                    }
+                }
+            }
+        }
+        return ParsedFilterOptions(
+            supported, caseSensitive, requiredTypes, excludedTypes, thirdParty,
+            domainIncludes, domainExcludes
+        )
+    }
+
+    private fun sameSiteHost(a: String, b: String): Boolean {
+        if (a.isEmpty() || b.isEmpty()) return false
+        return a == b || a.endsWith(".$b") || b.endsWith(".$a")
+    }
+
+    private fun hostWithinDomain(host: String, domain: String): Boolean =
+        host == domain || host.endsWith(".$domain")
+
+    private fun ParsedFilterOptions.appliesTo(host: String, request: FilterRequest): Boolean {
+        if (!supported) return false
+        if (requiredTypes.isNotEmpty() && request.resourceType !in requiredTypes) return false
+        if (request.resourceType in excludedTypes) return false
+        val pageHost = request.pageHost.trim().lowercase().trimEnd('.')
+        if (thirdParty != null) {
+            if (pageHost.isEmpty()) return false
+            val isThirdParty = !sameSiteHost(pageHost, host)
+            if (isThirdParty != thirdParty) return false
+        }
+        if (domainIncludes.isNotEmpty() || domainExcludes.isNotEmpty()) {
+            if (pageHost.isEmpty()) return false
+            if (domainIncludes.isNotEmpty() && domainIncludes.none { hostWithinDomain(pageHost, it) }) return false
+            if (domainExcludes.any { hostWithinDomain(pageHost, it) }) return false
+        }
+        return true
+    }
 
     /**
      * Minimal EasyList-compatible matcher for user-supplied custom rules:
@@ -597,8 +752,12 @@ object Security {
      *  - `|` anchors, `^` is a separator and `*` is a wildcard;
      *  - `/regex/` lines are matched as regular expressions;
      *  - anything else is a case-insensitive substring match against the full URL.
+     *  - `$options` are enforced when a [FilterRequest] context is supplied: `$third-party`,
+     *    `$first-party`, `$domain=a|~b`, resource types and `$match-case`; unsupported modifiers make
+     *    the rule inapplicable. Without a request context, options are ignored for backward compat.
      */
-    fun matchesCustomFilter(prefs: Prefs, url: String): Boolean = matchesCustomRules(prefs.customFilters(), url)
+    fun matchesCustomFilter(prefs: Prefs, url: String, request: FilterRequest? = null): Boolean =
+        matchesCustomRules(prefs.customFilters(), url, null, request)
 
     /** Splits EasyList `$options` while keeping regex rules such as `/banner\d+/$script` intact. */
     private fun splitRuleBody(rawBody: String): Pair<String, String> {
@@ -621,7 +780,12 @@ object Security {
     }
 
     /** Pure EasyList-style matcher for unit testing; exceptions (@@) always win over blocks. */
-    fun matchesCustomRules(rules: List<String>, url: String, hostOverride: String? = null): Boolean {
+    fun matchesCustomRules(
+        rules: List<String>,
+        url: String,
+        hostOverride: String? = null,
+        request: FilterRequest? = null
+    ): Boolean {
         if (rules.isEmpty()) return false
         val target = url.trim()
         if (target.isEmpty()) return false
@@ -637,20 +801,30 @@ object Security {
             val (parsedBody, optionsRaw) = splitRuleBody(rawBody)
             val optionTokens = optionsRaw.split(',').map { it.trim().lowercase() }.filter { it.isNotEmpty() }
             if (optionTokens.any { it == "badfilter" }) continue
+            val options = if (request != null) parseFilterOptions(optionTokens) else null
+            if (options != null && (!options.supported || !options.appliesTo(host, request!!))) continue
             val body = parsedBody.trim()
             if (body.isEmpty() || body == "/" || body == "//") continue
+            val caseSensitive = options?.caseSensitive == true
             val isRegexRule = body.length > 2 && body.startsWith("/") && body.endsWith("/")
             val matched = when {
                 isRegexRule -> runCatching {
-                    Regex(body.substring(1, body.length - 1), RegexOption.IGNORE_CASE).containsMatchIn(target)
+                    val pattern = body.substring(1, body.length - 1)
+                    val regex = if (caseSensitive) Regex(pattern) else Regex(pattern, RegexOption.IGNORE_CASE)
+                    regex.containsMatchIn(target)
                 }.getOrDefault(false)
-                body.startsWith("||") -> matchesDomainRule(body.removePrefix("||"), target, host)
+                body.startsWith("||") -> matchesDomainRule(body.removePrefix("||"), target, host, !caseSensitive)
                 body.startsWith("|") -> {
                     val pattern = body.removePrefix("|").removeSuffix("|")
-                    val regex = wildcardRegex(pattern, anchoredStart = true, anchoredEnd = body.endsWith("|"))
+                    val regex = wildcardRegex(
+                        pattern,
+                        anchoredStart = true,
+                        anchoredEnd = body.endsWith("|"),
+                        ignoreCase = !caseSensitive
+                    )
                     regex != null && regex.containsMatchIn(target)
                 }
-                else -> matchesUrlPattern(body, target)
+                else -> matchesUrlPattern(body, target, !caseSensitive)
             }
             if (matched) {
                 if (exception) return false
@@ -660,7 +834,7 @@ object Security {
         return blocked
     }
 
-    private fun matchesDomainRule(ruleBody: String, url: String, host: String): Boolean {
+    private fun matchesDomainRule(ruleBody: String, url: String, host: String, ignoreCase: Boolean = true): Boolean {
         var body = ruleBody
         if (body.startsWith("*.")) body = body.removePrefix("*.")
         if (body.isEmpty()) return false
@@ -682,15 +856,15 @@ object Security {
         val anchoredEnd = tail.endsWith("|")
         val pattern = if (anchoredEnd) tail.dropLast(1) else tail
         if (pattern.isEmpty()) return true
-        val regex = wildcardRegex(pattern, anchoredStart = false, anchoredEnd = anchoredEnd) ?: return false
+        val regex = wildcardRegex(pattern, anchoredStart = false, anchoredEnd = anchoredEnd, ignoreCase = ignoreCase) ?: return false
         return regex.containsMatchIn(url)
     }
 
-    private fun matchesUrlPattern(body: String, url: String): Boolean {
+    private fun matchesUrlPattern(body: String, url: String, ignoreCase: Boolean = true): Boolean {
         val anchoredEnd = body.endsWith("|")
         val pattern = if (anchoredEnd) body.dropLast(1) else body
         if (pattern.isEmpty()) return false
-        val regex = wildcardRegex(pattern, anchoredStart = false, anchoredEnd = anchoredEnd) ?: return false
+        val regex = wildcardRegex(pattern, anchoredStart = false, anchoredEnd = anchoredEnd, ignoreCase = ignoreCase) ?: return false
         return regex.containsMatchIn(url)
     }
 
