@@ -529,8 +529,13 @@ private fun unescapeHtml(s: String): String = s
 
 internal fun MainActivity.requestProfileExport() {
     val launch = { profileExportLauncher.launch("open-web-profile-backup.json") }
-    if (prefs.biometricLockExport && Vault.biometricAvailable(this)) {
-        Vault.requireAuth(this, "Unlock profile export", "Confirm it's you to export your settings backup") { launch() }
+    if (prefs.biometricLockExport) {
+        Vault.requireAuth(
+            this,
+            "Unlock profile export",
+            "Confirm it's you to export your settings backup",
+            onDenied = { result -> Sheets.toast(this, Vault.authMessage(result)) }
+        ) { launch() }
     } else {
         launch()
     }
@@ -642,8 +647,13 @@ internal fun MainActivity.importProfileFrom(uri: Uri) {
         Sheets.toast(this, "Profile restored · secrets were not included")
         recreate()
     }
-    if (prefs.biometricLockExport && Vault.biometricAvailable(this)) {
-        Vault.requireAuth(this, "Unlock profile restore", "Confirm it's you to import a settings backup") { apply() }
+    if (prefs.biometricLockExport) {
+        Vault.requireAuth(
+            this,
+            "Unlock profile restore",
+            "Confirm it's you to import a settings backup",
+            onDenied = { result -> Sheets.toast(this, Vault.authMessage(result)) }
+        ) { apply() }
     } else {
         apply()
     }

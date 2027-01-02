@@ -4,8 +4,10 @@ import android.content.Context
 import android.net.Uri
 import android.webkit.WebResourceResponse
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.URLEncoder
+import java.text.Normalizer
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
@@ -65,41 +67,306 @@ object Security {
     }
 
     private val DEV_WHITELIST_REGEX = Regex("^(localhost|127\\.0\\.0\\.1):(\\d{1,5})$")
+    private val URL_SCHEME_REGEX = Regex("^[a-z][a-z0-9+.-]*$")
+    private val HOST_LABEL_REGEX = Regex("^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+    private val LOOPBACK_INPUT_REGEX = Regex("^(localhost|127\\.0\\.0\\.1)(:\\d{1,5})?([/?#].*)?$", RegexOption.IGNORE_CASE)
+    private val COSMETIC_MARKERS = listOf("##", "#@#", "#?#", "#@?#", "#$#", "#@$#", "#%#", "#@%#")
+
+    /** Canonicalizes whitelist entries to lowercase host:port; returns null for anything else. */
+    fun normalizeDevWhitelistEntry(raw: String): String? {
+        val entry = raw.trim().lowercase()
+        val m = DEV_WHITELIST_REGEX.matchEntire(entry) ?: return null
+        val port = m.groupValues[2].toIntOrNull() ?: return null
+        if (port !in 1..65535) return null
+        return "${m.groupValues[1]}:$port"
+    }
 
     /** Only explicit loopback host:port entries such as localhost:8080 or 127.0.0.1:3000 are valid. */
-    fun isValidDevWhitelistEntry(entry: String): Boolean {
-        val m = DEV_WHITELIST_REGEX.matchEntire(entry.trim().lowercase()) ?: return false
-        val port = m.groupValues[2].toIntOrNull() ?: return false
-        return port in 1..65535
+    fun isValidDevWhitelistEntry(entry: String): Boolean = normalizeDevWhitelistEntry(entry) != null
+
+    /** Pure parsed URL authority used by the security gates (no Android Uri dependency). */
+    data class UrlParts(
+        val scheme: String,
+        val host: String,
+        val port: Int,
+        val explicitPort: Boolean,
+        val hasUserInfo: Boolean
+    )
+
+    /**
+     * Parses scheme/host/port for security checks. Malformed authorities, backslashes, control
+     * characters, invalid ports and malformed percent-encoded hosts are rejected (fail closed).
+     */
+    fun parseUrlParts(rawUrl: String): UrlParts? {
+        val url = rawUrl.trim()
+        if (url.isEmpty()) return null
+        val sep = url.indexOf("://")
+        if (sep <= 0) return null
+        val scheme = url.substring(0, sep).lowercase()
+        if (!URL_SCHEME_REGEX.matches(scheme)) return null
+        val rest = url.substring(sep + 3)
+        val end = rest.indexOfFirst { it == '/' || it == '?' || it == '#' }
+        val authority = if (end < 0) rest else rest.substring(0, end)
+        if (authority.isEmpty()) return null
+        if (authority.any { it.isWhitespace() || it.isISOControl() || it == '\\' }) return null
+        val at = authority.lastIndexOf('@')
+        val hasUserInfo = at >= 0
+        val hostPort = if (hasUserInfo) authority.substring(at + 1) else authority
+        if (hostPort.isEmpty()) return null
+        var host: String
+        var port = -1
+        var explicitPort = false
+        if (hostPort.startsWith("[")) {
+            val close = hostPort.indexOf(']')
+            if (close <= 1) return null
+            val after = hostPort.substring(close + 1)
+            if (after.isNotEmpty()) {
+                if (!after.startsWith(":")) return null
+                port = parsePort(after.substring(1)) ?: return null
+                explicitPort = true
+            }
+            host = decodePercentHost(hostPort.substring(1, close)).lowercase()
+            if (!host.contains(':')) return null
+        } else {
+            val colon = hostPort.indexOf(':')
+            val hostPart: String
+            if (colon >= 0) {
+                if (hostPort.indexOf(':', colon + 1) >= 0) return null
+                hostPart = hostPort.substring(0, colon)
+                port = parsePort(hostPort.substring(colon + 1)) ?: return null
+                explicitPort = true
+            } else {
+                hostPart = hostPort
+            }
+            host = decodePercentHost(hostPart).lowercase()
+            if (host.isEmpty() || host.contains(':')) return null
+        }
+        if (host.any {
+                it.isWhitespace() || it.isISOControl() || it == '/' || it == '?' || it == '#' ||
+                    it == '@' || it == '\\' || it == '[' || it == ']'
+            }
+        ) return null
+        if (!host.contains(':') && host.contains('%')) return null
+        return UrlParts(scheme, host, port, explicitPort, hasUserInfo)
+    }
+
+    private fun parsePort(text: String): Int? {
+        if (text.isEmpty() || text.length > 5 || !text.all { it.isDigit() }) return null
+        val port = text.toIntOrNull() ?: return null
+        return if (port in 1..65535) port else null
+    }
+
+    private fun decodePercentHost(input: String): String {
+        var current = input
+        repeat(3) {
+            if ('%' !in current) return current
+            val out = ByteArrayOutputStream()
+            var i = 0
+            var changed = false
+            while (i < current.length) {
+                val c = current[i]
+                if (c == '%' && i + 2 < current.length) {
+                    val hi = Character.digit(current[i + 1], 16)
+                    val lo = Character.digit(current[i + 2], 16)
+                    if (hi >= 0 && lo >= 0) {
+                        out.write((hi shl 4) or lo)
+                        i += 3
+                        changed = true
+                        continue
+                    }
+                }
+                out.write(c.toString().toByteArray(Charsets.UTF_8))
+                i++
+            }
+            if (!changed) return current
+            val next = String(out.toByteArray(), Charsets.UTF_8)
+            if (next == current) return current
+            current = next
+        }
+        return current
+    }
+
+    private fun parseIpv4Number(host: String): Long? {
+        val parts = host.split('.')
+        if (parts.isEmpty() || parts.size > 4) return null
+        val vals = LongArray(parts.size)
+        for (i in parts.indices) {
+            val p = parts[i]
+            if (p.isEmpty()) return null
+            val radix: Int
+            val digits: String
+            when {
+                p.startsWith("0x", ignoreCase = true) -> {
+                    radix = 16
+                    digits = p.substring(2)
+                }
+                p.length > 1 && p.startsWith("0") -> {
+                    radix = 8
+                    digits = p.substring(1)
+                }
+                else -> {
+                    radix = 10
+                    digits = p
+                }
+            }
+            if (digits.isEmpty()) return null
+            val valid = when (radix) {
+                16 -> digits.all { it in '0'..'9' || it.lowercaseChar() in 'a'..'f' }
+                8 -> digits.all { it in '0'..'7' }
+                else -> digits.all { it.isDigit() }
+            }
+            if (!valid) return null
+            vals[i] = digits.toLongOrNull(radix) ?: return null
+        }
+        if (parts.size == 1) return if (vals[0] in 0..0xFFFFFFFFL) vals[0] else null
+        for (i in 0 until parts.size - 1) if (vals[i] !in 0..255) return null
+        val last = vals.last()
+        val lastMax = when (parts.size) {
+            2 -> 0xFFFFFFL
+            3 -> 0xFFFFL
+            else -> 0xFFL
+        }
+        if (last !in 0..lastMax) return null
+        var value = 0L
+        for (i in 0 until parts.size - 1) value = (value shl 8) or vals[i]
+        value = (value shl (8 * (5 - parts.size))) or last
+        return if (value in 0..0xFFFFFFFFL) value else null
+    }
+
+    private fun looksNumericHost(host: String): Boolean {
+        val parts = host.split('.')
+        if (parts.isEmpty() || parts.size > 4) return false
+        return parts.all { p ->
+            p.isNotEmpty() && (
+                p.all { it.isDigit() } ||
+                    (p.length > 2 && (p.startsWith("0x") || p.startsWith("0X")) &&
+                        p.substring(2).all { it in '0'..'9' || it.lowercaseChar() in 'a'..'f' })
+                )
+        }
+    }
+
+    private fun isPrivateIpv4(value: Long): Boolean {
+        val a = ((value ushr 24) and 0xFF).toInt()
+        val b = ((value ushr 16) and 0xFF).toInt()
+        val c = ((value ushr 8) and 0xFF).toInt()
+        return a == 0 || a == 10 || a == 127 ||
+            (a == 169 && b == 254) ||
+            (a == 172 && b in 16..31) ||
+            (a == 192 && b == 168) ||
+            (a == 100 && b in 64..127) ||
+            (a == 192 && b == 0 && c == 0) ||
+            (a == 192 && b == 0 && c == 2) ||
+            (a == 192 && b == 88 && c == 99) ||
+            (a == 198 && (b == 18 || b == 19)) ||
+            (a == 198 && b == 51 && c == 100) ||
+            (a == 203 && b == 0 && c == 113) ||
+            a >= 224
+    }
+
+    private fun parseIpv6(host: String): IntArray? {
+        var s = host
+        if (s.startsWith("[") && s.endsWith("]")) s = s.substring(1, s.length - 1)
+        val zone = s.indexOf('%')
+        if (zone >= 0) s = s.substring(0, zone)
+        if (s.isEmpty() || ':' !in s) return null
+        val halves = s.split("::", limit = 2)
+        if (halves.size > 2) return null
+        fun parseGroups(seg: String): MutableList<Int>? {
+            val out = mutableListOf<Int>()
+            if (seg.isEmpty()) return out
+            val tokens = seg.split(':')
+            for ((idx, tok) in tokens.withIndex()) {
+                if (tok.isEmpty()) return null
+                if (tok.contains('.')) {
+                    if (idx != tokens.lastIndex) return null
+                    val v4 = parseIpv4Number(tok) ?: return null
+                    if (v4 !in 0..0xFFFFFFFFL) return null
+                    out.add(((v4 ushr 16) and 0xFFFFL).toInt())
+                    out.add((v4 and 0xFFFFL).toInt())
+                } else {
+                    if (tok.length > 4) return null
+                    if (!tok.all { it.isDigit() || it.lowercaseChar() in 'a'..'f' }) return null
+                    out.add(tok.toInt(16))
+                }
+            }
+            return out
+        }
+        val left = parseGroups(halves[0]) ?: return null
+        if (halves.size == 1) {
+            if (left.size != 8) return null
+            return left.toIntArray()
+        }
+        val right = parseGroups(halves[1]) ?: return null
+        if (left.size + right.size >= 8) return null
+        val result = ArrayList<Int>(8)
+        result.addAll(left)
+        repeat(8 - left.size - right.size) { result.add(0) }
+        result.addAll(right)
+        return if (result.size == 8) result.toIntArray() else null
+    }
+
+    private fun isPrivateIpv6(groups: IntArray): Boolean {
+        if (groups.size != 8) return true
+        val prefixZero = groups[0] == 0 && groups[1] == 0 && groups[2] == 0 && groups[3] == 0 && groups[4] == 0
+        if (prefixZero && groups[5] == 0 && groups[6] == 0 && groups[7] == 0) return true // ::
+        if (prefixZero && groups[5] == 0 && groups[6] == 0 && groups[7] == 1) return true // ::1
+        if (prefixZero && groups[5] == 0xFFFF) {
+            val v4 = ((groups[6].toLong() and 0xFFFFL) shl 16) or (groups[7].toLong() and 0xFFFFL)
+            return isPrivateIpv4(v4)
+        }
+        if (prefixZero && groups[5] == 0) {
+            val v4 = ((groups[6].toLong() and 0xFFFFL) shl 16) or (groups[7].toLong() and 0xFFFFL)
+            return isPrivateIpv4(v4)
+        }
+        val g0 = groups[0] and 0xFFFF
+        val g1 = groups[1] and 0xFFFF
+        if ((g0 and 0xFE00) == 0xFC00) return true // fc00::/7 unique local
+        if ((g0 and 0xFFC0) == 0xFE80) return true // fe80::/10 link-local
+        if ((g0 and 0xFFC0) == 0xFEC0) return true // fec0::/10 site-local (deprecated)
+        if ((g0 and 0xFF00) == 0xFF00) return true // ff00::/8 multicast
+        if (g0 == 0x2001 && g1 == 0x0DB8) return true // 2001:db8::/32 documentation
+        if (g0 == 0x2002) { // 6to4 embeds an IPv4 address in groups 1..2
+            val v4 = ((g1.toLong() and 0xFFFFL) shl 16) or (groups[2].toLong() and 0xFFFFL)
+            return isPrivateIpv4(v4)
+        }
+        if (g0 == 0x0064 && g1 == 0xFF9B) { // NAT64 well-known/local-use prefixes
+            if (groups[2] == 1) return true
+            if (groups[2] == 0 && groups[3] == 0 && groups[4] == 0 && groups[5] == 0) {
+                val v4 = ((groups[6].toLong() and 0xFFFFL) shl 16) or (groups[7].toLong() and 0xFFFFL)
+                return isPrivateIpv4(v4)
+            }
+        }
+        return false
+    }
+
+    private fun canonicalizeHost(rawHost: String): String {
+        var host = decodePercentHost(rawHost.trim().trim('[', ']').lowercase())
+        if (host.any { it.code > 0x7F }) {
+            host = runCatching { Normalizer.normalize(host, Normalizer.Form.NFKC) }.getOrDefault(host).lowercase()
+        }
+        host = host.replace('\u3002', '.').replace('\uFF0E', '.').replace('\uFF61', '.')
+        return host.trimEnd('.')
     }
 
     /** Local network / SSRF shield: loopback, RFC1918, link-local, CGNAT, IPv6 ULA/link-local, metadata. */
     fun isPrivateHost(rawHost: String): Boolean {
-        val host = rawHost.trim().trim('[', ']').lowercase().trimEnd('.')
+        val host = canonicalizeHost(rawHost)
         if (host.isEmpty()) return false
         if (host == "localhost" || host.endsWith(".localhost") || host.endsWith(".local")) return true
         if (host == "metadata.google.internal" || host == "metadata") return true
-        if (host == "::1" || host == "0:0:0:0:0:0:0:1") return true
-        if (host.startsWith("fc") || host.startsWith("fd") || host.startsWith("fe80:")) return true
-        val parts = host.split('.')
-        if (parts.size == 4 && parts.all { it.isNotEmpty() && it.length <= 3 && it.all { c -> c.isDigit() } }) {
-            val octets = parts.map { it.toInt() }
-            if (octets.any { it !in 0..255 }) return false
-            val a = octets[0]
-            val b = octets[1]
-            return a == 0 || a == 10 || a == 127 ||
-                (a == 169 && b == 254) ||
-                (a == 172 && b in 16..31) ||
-                (a == 192 && b == 168) ||
-                (a == 100 && b in 64..127)
+        if (host.contains(':')) {
+            val groups = parseIpv6(host) ?: return true
+            return isPrivateIpv6(groups)
         }
-        // Numeric forms such as 2130706433 or 0x7f000001 resolve to loopback on many stacks.
-        val numeric = host.toLongOrNull() ?: runCatching { host.removePrefix("0x").toLong(16) }.getOrNull()
-        if (numeric != null) return numeric in 0..0xFFFFFFFFL
+        if (looksNumericHost(host)) {
+            val v4 = parseIpv4Number(host) ?: return true
+            if (!host.contains('.')) return true // bare numeric/hex/octal host forms are blocked
+            return isPrivateIpv4(v4)
+        }
         return false
     }
 
-    fun firstPartyHost(url: String): String = runCatching { Uri.parse(url).host }.getOrNull()?.lowercase() ?: ""
+    fun firstPartyHost(url: String): String = parseUrlParts(url)?.host ?: ""
 
     /** Keeps local messages purely monochrome. */
 
@@ -108,29 +375,71 @@ object Security {
 
     private val IMAGE_EXTS = setOf("jpg", "jpeg", "png", "gif", "webp", "bmp", "svg", "avif", "ico")
 
-    /** Loads the bundled on-device blocklist (domain|CATEGORY). No network fetch, ever. */
-    fun loadBlocklist(context: Context): Set<String> {
+    private fun isValidHostName(host: String, requireDot: Boolean): Boolean {
+        if (host.isEmpty() || host.length > 253) return false
+        if (requireDot && !host.contains('.')) return false
+        if (host.startsWith('.') || host.endsWith('.') || host.contains("..")) return false
+        return host.split('.').all { HOST_LABEL_REGEX.matches(it) }
+    }
+
+    private fun cleanRuleLine(raw: String): String = raw.trim().removePrefix("\uFEFF").trim()
+
+    private fun isCosmeticRule(rule: String): Boolean = COSMETIC_MARKERS.any { rule.contains(it) }
+
+    /**
+     * Extracts a host-only domain from either the bundled `domain|CATEGORY` format or
+     * host-only EasyList rules (`||example.com^`). Path/option-specific EasyList rules are
+     * intentionally skipped because a domain-only blocklist cannot enforce their scope safely.
+     */
+    private fun extractBlocklistHost(rule: String): String? {
+        if (rule.startsWith("@@")) return null
+        if (rule.startsWith("||")) {
+            val body = rule.removePrefix("||").trim()
+            if (body.isEmpty() || body.contains('$')) return null
+            if (body.any { it == '/' || it == '*' || it == '?' || it == ':' || it == '|' }) return null
+            var host = body
+            if (host.endsWith('^')) host = host.dropLast(1)
+            if (host.contains('^')) return null
+            return host.trim().lowercase().trimEnd('.').ifEmpty { null }
+        }
+        if ('|' in rule) {
+            return rule.substringBefore('|').trim().lowercase().trimEnd('.').ifEmpty { null }
+        }
+        if (rule.startsWith("|") || rule.any { it.isWhitespace() } || rule.contains('$')) return null
+        if (rule.any { it == '/' || it == '*' || it == '^' || it == '=' || it == ':' }) return null
+        return rule.trim().lowercase().trimEnd('.').ifEmpty { null }
+    }
+
+    /** Parses bundled blocklist lines (domain|CATEGORY), ignoring comments and malformed hosts. */
+    fun parseBlocklistLines(lines: Sequence<String>): Set<String> {
         val set = HashSet<String>()
-        runCatching {
-            context.assets.open("blocklist.txt").bufferedReader().useLines { lines ->
-                lines.forEach { line ->
-                    val t = line.trim()
-                    if (t.isNotEmpty() && !t.startsWith("#")) {
-                        val host = t.substringBefore('|').trim().lowercase()
-                        if (host.isNotEmpty() && !host.contains(' ')) set.add(host)
-                    }
-                }
-            }
+        lines.forEach { line ->
+            val trimmed = cleanRuleLine(line)
+            if (trimmed.isEmpty() || trimmed.startsWith("#") || trimmed.startsWith("!") || trimmed.startsWith("[")) return@forEach
+            if (isCosmeticRule(trimmed)) return@forEach
+            val rule = trimmed.substringBefore('#').trim()
+            if (rule.isEmpty() || rule.startsWith("@@")) return@forEach
+            val host = extractBlocklistHost(rule) ?: return@forEach
+            if (isValidHostName(host, requireDot = true)) set.add(host)
         }
         return set
     }
 
+    /** Loads the bundled on-device blocklist (domain|CATEGORY). No network fetch, ever. */
+    fun loadBlocklist(context: Context): Set<String> =
+        runCatching {
+            context.assets.open("blocklist.txt").bufferedReader().useLines { lines ->
+                parseBlocklistLines(lines)
+            }
+        }.getOrDefault(emptySet())
+
     /** Exact host or any parent domain match, e.g. ads.example.doubleclick.net -> doubleclick.net. */
     fun hostOf(url: String): String =
-        runCatching { Uri.parse(url).host }.getOrNull()?.lowercase()?.removePrefix("www.") ?: ""
+        parseUrlParts(url)?.host?.trimEnd('.')?.removePrefix("www.") ?: ""
 
     fun isBlocked(host: String, blocklist: Set<String>): Boolean {
-        var cur = host.lowercase().trimEnd('.')
+        var cur = host.trim().trim('[', ']').lowercase().trimEnd('.')
+        if (cur.isEmpty() || cur.contains(':') || cur.contains('/') || cur.any { it.isWhitespace() }) return false
         while (cur.isNotEmpty()) {
             if (cur in blocklist) return true
             val dot = cur.indexOf('.')
@@ -163,7 +472,7 @@ object Security {
         if (Regex("^[a-zA-Z][a-zA-Z0-9+.-]*://").containsMatchIn(s)) {
             return s.startsWith("http://", true) || s.startsWith("https://", true)
         }
-        if (s.startsWith("localhost", true)) return true
+        if (LOOPBACK_INPUT_REGEX.matches(s)) return true
         val domain = Regex("^([a-zA-Z0-9-]+\\.)+[a-zA-Z]{2,}(:\\d{1,5})?([/?#].*)?$")
         val ipv4 = Regex("^\\d{1,3}(\\.\\d{1,3}){3}(:\\d{1,5})?([/?#].*)?$")
         return domain.matches(s) || ipv4.matches(s)
@@ -203,40 +512,69 @@ object Security {
                 if (engine != null) return buildSearchUrl(engine.template, rest)
             }
         }
-        if (looksLikeUrl(s)) return normalizeAddress(s)
+        if (looksLikeUrl(s)) {
+            val whitelist = prefs.devWhitelist()
+            // Preserve cleartext only for explicitly whitelisted loopback host:port entries.
+            if (s.startsWith("http://", true) && isDevAllowedParts(whitelist, s)) return s
+            if (!s.contains("://") && isDevAllowedParts(whitelist, "http://$s")) return "http://$s"
+            return normalizeAddress(s)
+        }
         return buildSearchUrl(prefs.engine(prefs.searchEngineId).template, s)
     }
 
     /** True when the URL targets loopback / private LAN / cloud metadata (SSRF shield). */
     fun isPrivateUrl(url: String): Boolean {
-        val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return false
-        val host = uri.host ?: return false
-        return isPrivateHost(host)
+        val parts = parseUrlParts(url) ?: return false
+        return isPrivateHost(parts.host)
     }
 
     /** Explicit local dev whitelist check: http/https localhost/127.0.0.1 with a listed port. */
-    fun isDevAllowedUrl(prefs: Prefs, url: String): Boolean {
-        val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return false
-        val scheme = uri.scheme?.lowercase() ?: return false
-        if (scheme != "http" && scheme != "https") return false
-        val host = uri.host?.lowercase() ?: return false
+    fun isDevAllowedParts(whitelist: Set<String>, url: String): Boolean {
+        val parts = parseUrlParts(url) ?: return false
+        if (parts.hasUserInfo) return false
+        if (parts.scheme != "http" && parts.scheme != "https") return false
+        val host = parts.host
         if (host != "localhost" && host != "127.0.0.1") return false
-        val port = if (uri.port > 0) uri.port else if (scheme == "https") 443 else 80
-        return prefs.devWhitelist().contains("$host:$port")
+        val port = when {
+            parts.explicitPort -> parts.port
+            parts.scheme == "https" -> 443
+            else -> 80
+        }
+        if (port !in 1..65535) return false
+        val canonical = "$host:$port"
+        return whitelist.any { normalizeDevWhitelistEntry(it) == canonical }
+    }
+
+    fun isDevAllowedUrl(prefs: Prefs, url: String): Boolean = isDevAllowedParts(prefs.devWhitelist(), url)
+
+    /** True only for exact internal pages served under https://openweb.local. */
+    fun isLocalPageUrl(url: String): Boolean {
+        val parts = parseUrlParts(url) ?: return false
+        if (parts.hasUserInfo) return false
+        if (parts.scheme != "https" || parts.host != LOCAL_HOST) return false
+        if (parts.explicitPort && parts.port != 443) return false
+        return true
     }
 
     /** HTTPS-first unless the URL is an explicitly whitelisted local development server. */
-    fun secureUrl(prefs: Prefs, url: String): String {
+    fun secureUrl(whitelist: Set<String>, url: String): String {
         val raw = url.trim()
-        if (raw.startsWith("http://", true) && isDevAllowedUrl(prefs, raw)) return raw
+        if (raw.startsWith("http://", true) && isDevAllowedParts(whitelist, raw)) return raw
         return httpsUpgrade(raw)
     }
 
+    fun secureUrl(prefs: Prefs, url: String): String = secureUrl(prefs.devWhitelist(), url)
+
     /** SSRF shield: public hosts pass; loopback/LAN/metadata pass only as explicit dev whitelist. */
-    fun passesSsrfShield(prefs: Prefs, url: String): Boolean {
-        if (!isPrivateUrl(url)) return true
-        return isDevAllowedUrl(prefs, url)
+    fun passesSsrfShield(whitelist: Set<String>, url: String): Boolean {
+        val parts = parseUrlParts(url) ?: return false
+        if (parts.scheme != "http" && parts.scheme != "https") return false
+        if (isLocalPageUrl(url)) return true
+        if (!isPrivateHost(parts.host)) return true
+        return isDevAllowedParts(whitelist, url)
     }
+
+    fun passesSsrfShield(prefs: Prefs, url: String): Boolean = passesSsrfShield(prefs.devWhitelist(), url)
 
     private fun wildcardRegex(pattern: String, anchoredStart: Boolean, anchoredEnd: Boolean): Regex? = runCatching {
         val sb = StringBuilder()
@@ -260,34 +598,59 @@ object Security {
      *  - `/regex/` lines are matched as regular expressions;
      *  - anything else is a case-insensitive substring match against the full URL.
      */
-    fun matchesCustomFilter(prefs: Prefs, url: String): Boolean {
-        val rules = prefs.customFilters()
+    fun matchesCustomFilter(prefs: Prefs, url: String): Boolean = matchesCustomRules(prefs.customFilters(), url)
+
+    /** Splits EasyList `$options` while keeping regex rules such as `/banner\d+/$script` intact. */
+    private fun splitRuleBody(rawBody: String): Pair<String, String> {
+        if (rawBody.startsWith("/")) {
+            val lastSlash = rawBody.lastIndexOf('/')
+            if (lastSlash > 0) {
+                val after = rawBody.substring(lastSlash + 1)
+                if (after.isEmpty()) return rawBody to ""
+                if (after.startsWith("$")) {
+                    return rawBody.substring(0, lastSlash + 1).trim() to after.substring(1)
+                }
+            }
+        }
+        val dollar = rawBody.indexOf('$')
+        return if (dollar >= 0) {
+            Pair(rawBody.substring(0, dollar).trim(), rawBody.substring(dollar + 1))
+        } else {
+            Pair(rawBody, "")
+        }
+    }
+
+    /** Pure EasyList-style matcher for unit testing; exceptions (@@) always win over blocks. */
+    fun matchesCustomRules(rules: List<String>, url: String, hostOverride: String? = null): Boolean {
         if (rules.isEmpty()) return false
-        val host = firstPartyHost(url)
+        val target = url.trim()
+        if (target.isEmpty()) return false
+        val host = (hostOverride ?: firstPartyHost(target)).lowercase().trimEnd('.')
         var blocked = false
         for (raw in rules) {
-            val rule = raw.trim()
-            if (rule.isEmpty() || rule.startsWith("!") || rule.startsWith("[")) continue
+            val rule = cleanRuleLine(raw)
+            if (rule.isEmpty() || rule.startsWith("!") || rule.startsWith("[") || rule.startsWith("#")) continue
+            if (isCosmeticRule(rule)) continue
             val exception = rule.startsWith("@@")
-            val body = if (exception) rule.removePrefix("@@") else rule
-            if (body.isEmpty()) continue
+            val rawBody = if (exception) rule.removePrefix("@@").trim() else rule
+            if (rawBody.isEmpty()) continue
+            val (parsedBody, optionsRaw) = splitRuleBody(rawBody)
+            val optionTokens = optionsRaw.split(',').map { it.trim().lowercase() }.filter { it.isNotEmpty() }
+            if (optionTokens.any { it == "badfilter" }) continue
+            val body = parsedBody.trim()
+            if (body.isEmpty() || body == "/" || body == "//") continue
+            val isRegexRule = body.length > 2 && body.startsWith("/") && body.endsWith("/")
             val matched = when {
-                body.length > 2 && body.startsWith("/") && body.endsWith("/") -> runCatching {
-                    Regex(body.substring(1, body.length - 1), RegexOption.IGNORE_CASE).containsMatchIn(url)
+                isRegexRule -> runCatching {
+                    Regex(body.substring(1, body.length - 1), RegexOption.IGNORE_CASE).containsMatchIn(target)
                 }.getOrDefault(false)
-                body.startsWith("||") -> {
-                    val domain = body.removePrefix("||").substringBefore('^').substringBefore('/').substringBefore('*').lowercase()
-                    domain.isNotEmpty() && (host == domain || host.endsWith(".$domain"))
-                }
+                body.startsWith("||") -> matchesDomainRule(body.removePrefix("||"), target, host)
                 body.startsWith("|") -> {
                     val pattern = body.removePrefix("|").removeSuffix("|")
-                    wildcardRegex(pattern, anchoredStart = true, anchoredEnd = body.endsWith("|"))?.containsMatchIn(url) ?: false
+                    val regex = wildcardRegex(pattern, anchoredStart = true, anchoredEnd = body.endsWith("|"))
+                    regex != null && regex.containsMatchIn(target)
                 }
-                else -> {
-                    val clean = if (body.endsWith("|")) body.removeSuffix("|") else body
-                    val regex = wildcardRegex(clean, anchoredStart = false, anchoredEnd = body.endsWith("|"))
-                    if (regex != null && regex.containsMatchIn(url)) true else url.contains(body, ignoreCase = true)
-                }
+                else -> matchesUrlPattern(body, target)
             }
             if (matched) {
                 if (exception) return false
@@ -295,6 +658,40 @@ object Security {
             }
         }
         return blocked
+    }
+
+    private fun matchesDomainRule(ruleBody: String, url: String, host: String): Boolean {
+        var body = ruleBody
+        if (body.startsWith("*.")) body = body.removePrefix("*.")
+        if (body.isEmpty()) return false
+        var hostEnd = body.length
+        for (i in body.indices) {
+            val c = body[i]
+            if (c == '/' || c == '^' || c == '*' || c == '?' || c == ':' || c == '|') {
+                hostEnd = i
+                break
+            }
+        }
+        var domain = body.substring(0, hostEnd).trim().lowercase()
+        if (domain.endsWith('.')) domain = domain.dropLast(1)
+        if (!isValidHostName(domain, requireDot = false)) return false
+        if (!(host == domain || host.endsWith(".$domain"))) return false
+        var tail = body.substring(hostEnd)
+        if (tail.startsWith("^")) tail = tail.substring(1)
+        if (tail.isEmpty() || tail == "|" || tail == "^") return true
+        val anchoredEnd = tail.endsWith("|")
+        val pattern = if (anchoredEnd) tail.dropLast(1) else tail
+        if (pattern.isEmpty()) return true
+        val regex = wildcardRegex(pattern, anchoredStart = false, anchoredEnd = anchoredEnd) ?: return false
+        return regex.containsMatchIn(url)
+    }
+
+    private fun matchesUrlPattern(body: String, url: String): Boolean {
+        val anchoredEnd = body.endsWith("|")
+        val pattern = if (anchoredEnd) body.dropLast(1) else body
+        if (pattern.isEmpty()) return false
+        val regex = wildcardRegex(pattern, anchoredStart = false, anchoredEnd = anchoredEnd) ?: return false
+        return regex.containsMatchIn(url)
     }
 
     /**

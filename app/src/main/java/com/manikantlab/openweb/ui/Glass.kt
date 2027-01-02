@@ -26,10 +26,12 @@ import kotlin.math.max
  *
  *  - Translucent layered glass drawable: tinted fill + vertical sheen + hairline border and an
  *    optional specular top-edge highlight.
- *  - Android 12+ (API 31): blurred backdrop layer driven by RenderEffect.createBlurEffect with a
+ *  - Android 13+ (API 33): cached AGSL RuntimeShader + RenderEffect.createChainEffect blur/lensing
+ *    tier with graceful fallback to the API 31 blur tier if shader compilation/effect setup fails.
+ *  - Android 12 (API 31–32): blurred backdrop layer driven by RenderEffect.createBlurEffect with a
  *    configurable 0–24dp radius (default 20dp, recommended 16–24dp).
- *  - Android 11 and lower, or when "Pure Solid OLED / Reduce Transparency" is on: an opaque or
- *    semi-opaque solid surface fallback with no blur.
+ *  - Android 11 and lower (API 26–30), or when "Pure Solid OLED / Reduce Transparency" is on: an
+ *    opaque or semi-opaque solid surface fallback with no blur.
  */
 object Glass {
 
@@ -58,16 +60,37 @@ object Glass {
         return spec.blurDp * context.resources.displayMetrics.density
     }
 
-    /** Applies the RenderEffect blur to a backdrop layer on Android 12+ when enabled. */
+    /** Applies the backdrop blur/lensing effect to a view using the current glass preferences. */
     fun applyBlur(context: Context, view: View) {
-        if (Build.VERSION.SDK_INT < 31) return
-        val radius = blurRadiusPx(context)
-        if (radius <= 0f) {
-            view.setRenderEffect(null)
+        applyBlurRadius(view, blurRadiusPx(context))
+    }
+
+    /**
+     * Applies the best available backdrop effect for API 26–35:
+     * API 33+ cached AGSL RuntimeShader chain, API 31–32 RenderEffect blur, else no blur.
+     * Any shader/effect failure falls back safely and clears the effect if nothing can be applied.
+     */
+    fun applyBlurRadius(view: View, radiusPx: Float) {
+        if (Build.VERSION.SDK_INT < 31 || radiusPx <= 0f) {
+            clearBlur(view)
             return
         }
-        view.setLayerType(View.LAYER_TYPE_HARDWARE, null)
-        view.setRenderEffect(RenderEffect.createBlurEffect(radius, radius, Shader.TileMode.CLAMP))
+        runCatching { view.setLayerType(View.LAYER_TYPE_HARDWARE, null) }
+        var applied = false
+        if (Build.VERSION.SDK_INT >= 33) {
+            applied = runCatching { RenderEffectTier.applyAgsShader(view, radiusPx) }.getOrDefault(false)
+        }
+        if (!applied) {
+            applied = runCatching { RenderEffectTier.applyBlur(view, radiusPx) }.getOrDefault(false)
+        }
+        if (!applied) clearBlur(view)
+    }
+
+    /** Clears any RenderEffect/blur layer on API 31+ without throwing on unsupported devices. */
+    fun clearBlur(view: View) {
+        if (Build.VERSION.SDK_INT < 31) return
+        runCatching { RenderEffectTier.clear(view) }
+        runCatching { view.setLayerType(View.LAYER_TYPE_NONE, null) }
     }
 
     fun glassColor(context: Context, palette: Palette, solid: Boolean = false, level: Int = 0): Int {
@@ -88,7 +111,7 @@ object Glass {
 
     fun drawable(context: Context, radiusDp: Float, palette: Palette, solid: Boolean = false, level: Int = 0): GlassDrawable =
         GlassDrawable(
-            context = context.applicationContext,
+            context = context.applicationContext ?: context,
             paletteMode = palette.mode,
             radiusPx = radiusDp * context.resources.displayMetrics.density,
             solid = solid || spec(context).solid,
@@ -108,6 +131,54 @@ object Glass {
         override fun getOutline(view: View, outline: android.graphics.Outline) {
             outline.setRoundRect(0, 0, view.width, view.height, radiusPx)
         }
+    }
+}
+
+/**
+ * API 31+ RenderEffect helpers, isolated so API 26–30 class verification never needs RenderEffect.
+ * The AGSL shader is compiled lazily once and reused; any failure returns false so callers can
+ * fall back to the API 31 blur tier or the flat-frosted surface.
+ */
+private object RenderEffectTier {
+    fun applyBlur(view: View, radiusPx: Float): Boolean {
+        val effect = RenderEffect.createBlurEffect(radiusPx, radiusPx, Shader.TileMode.CLAMP)
+        view.setRenderEffect(effect)
+        return true
+    }
+
+    fun applyAgsShader(view: View, radiusPx: Float): Boolean {
+        if (Build.VERSION.SDK_INT < 33) return false
+        val shader = AgslShader.shader ?: return false
+        val width = max(view.width, 1).toFloat()
+        val height = max(view.height, 1).toFloat()
+        shader.setFloatUniform("resolution", width, height)
+        val blur = RenderEffect.createBlurEffect(radiusPx, radiusPx, Shader.TileMode.CLAMP)
+        val lens = RenderEffect.createRuntimeShaderEffect(shader, "content")
+        view.setRenderEffect(RenderEffect.createChainEffect(lens, blur))
+        return true
+    }
+
+    fun clear(view: View) {
+        view.setRenderEffect(null)
+    }
+}
+
+/** Lazy singleton cache for the monochrome AGSL specular/lensing shader (dispersion = 0.0). */
+private object AgslShader {
+    private const val SOURCE = """
+        uniform shader content;
+        uniform float2 resolution;
+        half4 main(float2 fragCoord) {
+            half4 c = content.eval(fragCoord);
+            float2 uv = fragCoord / max(resolution, float2(1.0, 1.0));
+            float sheen = 0.05 * (1.0 - clamp(uv.y, 0.0, 1.0));
+            c.rgb = c.rgb + half(sheen);
+            return c;
+        }
+    """
+
+    val shader: android.graphics.RuntimeShader? by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        runCatching { android.graphics.RuntimeShader(SOURCE) }.getOrNull()
     }
 }
 
@@ -249,6 +320,14 @@ class GlassBackdropView @JvmOverloads constructor(
         super.onAttachedToWindow()
         appliedKey = ""
         refreshEffect()
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        if (w != oldw || h != oldh) {
+            appliedKey = ""
+            refreshEffect()
+        }
     }
 
     override fun onDraw(canvas: Canvas) {

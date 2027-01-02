@@ -430,8 +430,7 @@ class Prefs private constructor(context: Context) {
 
     /** Validates & adds an explicit opt-in entry such as "localhost:8080" or "127.0.0.1:3000". */
     fun addDevWhitelist(raw: String): Boolean {
-        val entry = raw.trim().lowercase()
-        if (!Security.isValidDevWhitelistEntry(entry)) return false
+        val entry = Security.normalizeDevWhitelistEntry(raw) ?: return false
         val set = devWhitelist()
         set.add(entry)
         sp.edit().putStringSet("dev_whitelist", set).apply()
@@ -441,6 +440,7 @@ class Prefs private constructor(context: Context) {
     fun removeDevWhitelist(entry: String) {
         val set = devWhitelist()
         set.remove(entry.trim().lowercase())
+        Security.normalizeDevWhitelistEntry(entry)?.let { set.remove(it) }
         sp.edit().putStringSet("dev_whitelist", set).apply()
     }
 
@@ -531,13 +531,7 @@ class Prefs private constructor(context: Context) {
      * an explicit host:port entry added by the user are eligible — public HTTP and every other
      * private/LAN address stays blocked by the SSRF shield and HTTPS-first.
      */
-    fun isDevAllowed(url: String): Boolean {
-        val uri = runCatching { android.net.Uri.parse(url) }.getOrNull() ?: return false
-        val host = uri.host?.lowercase() ?: return false
-        if (host != "localhost" && host != "127.0.0.1") return false
-        val port = if (uri.port > 0) uri.port else 80
-        return devWhitelist().contains("$host:$port")
-    }
+    fun isDevAllowed(url: String): Boolean = Security.isDevAllowedParts(devWhitelist(), url)
 
     // ------------------------------------------------------------------ anti-fingerprint & DoH
 

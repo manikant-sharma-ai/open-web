@@ -49,6 +49,7 @@ class SearchBarView @JvmOverloads constructor(
     private val clearButton: ImageButton
     private val underline: View
     private val searchIcon: ImageView
+    private val backdrop: GlassBackdropView
     private val palette = PaletteManager.current(context)
     private val ease = PathInterpolator(0.2f, 0f, 0f, 1f)
     private var underlineAnim: ValueAnimator? = null
@@ -58,13 +59,13 @@ class SearchBarView @JvmOverloads constructor(
     var onFocusChanged: ((Boolean) -> Unit)? = null
 
     init {
+        backdrop = GlassBackdropView(context)
+        addView(backdrop, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         refreshGlassBackground(false)
         clipToOutline = true
         outlineProvider = Glass.roundOutline(Ui.dp(context, 28).toFloat())
         elevation = Ui.dp(context, 3).toFloat()
         isClickable = true
-
-        addView(GlassBackdropView(context), LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
 
         val row = LinearLayout(context)
         row.orientation = LinearLayout.HORIZONTAL
@@ -189,6 +190,12 @@ class SearchBarView @JvmOverloads constructor(
     private fun refreshGlassBackground(focused: Boolean) {
         background = Glass.drawable(context, 28f, palette, level = if (focused) 1 else 0)
         elevation = Ui.dp(context, if (focused) 8 else 3).toFloat()
+        backdrop.refreshEffect()
+    }
+
+    /** Re-applies the backdrop effect after blur / Reduce Transparency preference changes. */
+    fun refreshGlass() {
+        refreshGlassBackground(editText.hasFocus())
     }
 
     private fun updateClearButton() {

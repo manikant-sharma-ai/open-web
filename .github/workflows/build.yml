@@ -2,11 +2,11 @@ name: Build Open Web APK
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, v0.3-dev ]
     tags:
       - 'v*'
   pull_request:
-    branches: [ main ]
+    branches: [ main, v0.3-dev ]
   workflow_dispatch:
 
 permissions:
@@ -14,7 +14,7 @@ permissions:
 
 jobs:
   build-debug:
-    name: Assemble OpenWeb-v0.2.apk
+    name: Assemble OpenWeb-v0.3.apk
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -27,8 +27,19 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Gradle
+      - name: Cache Gradle wrapper distribution
+        uses: actions/cache@v4
+        with:
+          path: ~/.gradle/wrapper/dists
+          key: gradle-wrapper-${{ runner.os }}-${{ hashFiles('gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-wrapper-${{ runner.os }}-
+
+      - name: Set up Gradle (with dependency cache)
         uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/v0.3-dev' }}
+          cache-cleanup: on-success
 
       - name: Make Gradle wrapper executable
         run: chmod +x ./gradlew
@@ -36,32 +47,40 @@ jobs:
       - name: Build debug APK
         run: ./gradlew assembleDebug --no-daemon --stacktrace
 
+      - name: Run unit tests
+        run: ./gradlew testDebugUnitTest --no-daemon --stacktrace
+
+      # Non-blocking until a lint baseline is verified in CI
+      - name: Run Android lint (non-blocking)
+        continue-on-error: true
+        run: ./gradlew lintDebug --no-daemon --stacktrace
+
       - name: Prepare named APK
         run: |
           ls -la app/build/outputs/apk/debug/
-          cp app/build/outputs/apk/debug/app-debug.apk OpenWeb-v0.2.apk
+          cp app/build/outputs/apk/debug/app-debug.apk OpenWeb-v0.3.apk
 
       - name: Upload debug APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: OpenWeb-v0.2-apk
+          name: OpenWeb-v0.3-apk
           path: |
             app/build/outputs/apk/debug/app-debug.apk
-            OpenWeb-v0.2.apk
+            OpenWeb-v0.3.apk
           if-no-files-found: error
           retention-days: 30
 
-      # Push to main -> rolling "latest" release carrying OpenWeb-v0.2.apk
+      # Push to main/v0.3-dev or manual dispatch -> rolling "latest" release carrying OpenWeb-v0.3.apk
       - name: Publish / update latest GitHub Release
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/v0.3-dev'))
         uses: softprops/action-gh-release@v2
         with:
-          name: Open Web v0.2 (latest debug build)
+          name: Open Web v0.3 (latest debug build)
           tag_name: latest
           body: |
-            Open Web v0.2 — latest debug build from `main` (${{ github.sha }}).
+            Open Web v0.3 — latest debug build from `${{ github.ref_name }}` (${{ github.sha }}).
 
-            Download the APK below: `OpenWeb-v0.2.apk` (debug-signed, for testing).
+            Download the APK below: `OpenWeb-v0.3.apk` (debug-signed, for testing).
 
             - Black & White + Liquid Glass rehaul: Pure AMOLED / Dark / Light / Follow System, 0–24dp blur intensity, glass opacity, specular borders, Reduce Transparency, homepage studio, favorites grid and wallpaper effects.
             - 7-module Settings & Virtual Access architecture: Appearance; Tabs & Gestures & Reading; Search; Security & Privacy; Downloads; AI & Dev Tools; Backup & System.
@@ -69,7 +88,7 @@ jobs:
             - App-private download sandbox with filename hardening, pause/resume/cancel, SHA-256 viewer and user-triggered export.
             - 8 exact Uiverse.io Keep components (MIT credited): Stroke Checkbox, Sun/Moon Switch, Tiny Browser Widget Card, Expanding Search Bar, 3x3 Pulsing Square Loader, Rotating "+" New Page Button, Download→Open Morphing Pill, Minimalist Checkmark Toggle.
           make_latest: true
-          files: OpenWeb-v0.2.apk
+          files: OpenWeb-v0.3.apk
           overwrite_files: true
 
       # Version tag push (v*) -> versioned release
@@ -80,5 +99,5 @@ jobs:
           name: Open Web ${{ github.ref_name }}
           tag_name: ${{ github.ref_name }}
           generate_release_notes: true
-          files: OpenWeb-v0.2.apk
+          files: OpenWeb-v0.3.apk
           overwrite_files: true

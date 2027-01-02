@@ -44,6 +44,8 @@ object Sheets {
         action: (() -> Unit)? = null,
         builder: (LinearLayout, BottomSheetDialog) -> Unit
     ): BottomSheetDialog {
+        // Activity lifecycle guard: never build/show a sheet on a finishing or destroyed activity.
+        if (activity.isFinishing || activity.isDestroyed) return BottomSheetDialog(activity)
         val p = PaletteManager.current(activity)
         val ctx = activity
         val dialog = BottomSheetDialog(ctx)
@@ -313,6 +315,7 @@ object Sheets {
         negativeLabel: String = "Cancel",
         onSubmit: (List<String>) -> String?
     ): Dialog {
+        if (activity.isFinishing || activity.isDestroyed) return Dialog(activity)
         val ctx = activity
         val p = PaletteManager.current(ctx)
         val dialog = Dialog(ctx)
@@ -394,6 +397,7 @@ object Sheets {
         danger: Boolean = false,
         onConfirm: () -> Unit
     ): Dialog {
+        if (activity.isFinishing || activity.isDestroyed) return Dialog(activity)
         val ctx = activity
         val p = PaletteManager.current(ctx)
         val dialog = Dialog(ctx)
@@ -456,7 +460,9 @@ object Sheets {
                 content.addView(
                     row(ctx, label, sub, trailing = trailing) {
                         dialog.dismiss()
-                        Handler(Looper.getMainLooper()).postDelayed({ onPick(i) }, 140L)
+                        Handler(Looper.getMainLooper()).postDelayed({
+                            if (!activity.isFinishing && !activity.isDestroyed) onPick(i)
+                        }, 140L)
                     }
                 )
                 if (i < options.size - 1) content.addView(divider(ctx))
@@ -468,7 +474,7 @@ object Sheets {
     private fun applyGlassWindow(dialog: Dialog) {
         val w = dialog.window ?: return
         if (Build.VERSION.SDK_INT >= 31) {
-            val ctx = dialog.context
+            val ctx = dialog.context.applicationContext ?: dialog.context
             val spec = Glass.spec(ctx)
             val radiusPx = if (spec.solid || spec.blurDp <= 0) 0 else (spec.blurDp * ctx.resources.displayMetrics.density).toInt()
             runCatching {
@@ -479,7 +485,9 @@ object Sheets {
     }
 
     fun toast(ctx: Context, message: String) {
-        android.widget.Toast.makeText(ctx, message, android.widget.Toast.LENGTH_SHORT).show()
+        runCatching {
+            android.widget.Toast.makeText(ctx.applicationContext ?: ctx, message, android.widget.Toast.LENGTH_SHORT).show()
+        }
     }
 
     fun colorFilter(ctx: Context, view: ImageButton, color: Int) {

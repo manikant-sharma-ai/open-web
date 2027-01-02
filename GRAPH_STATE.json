@@ -21,6 +21,26 @@
     "NODE_3_USER_QA": "pending",
     "NODE_4_RELEASE": "pending"
   },
+  "loop_guardrails": {
+    "allowed_paths": [
+      "app/",
+      ".github/workflows/build.yml",
+      "GRAPH_STATE.json",
+      "SQUAD_CHAT.md",
+      "loop_graph.sh",
+      ".opencode/handoff/"
+    ],
+    "protected_paths": [
+      "AGENTS.md",
+      "app/src/main/java/com/manikantlab/openweb/data/MenuCatalog.kt",
+      "app/src/main/java/com/manikantlab/openweb/data/Models.kt"
+    ],
+    "build_check_enabled": true,
+    "skip_build_if_sdk_missing": true,
+    "build_check_command": "./gradlew assembleDebug --no-daemon --console=plain",
+    "build_check_timeout_seconds": 1200,
+    "rollback_on_build_fail": true
+  },
   "graph": {
     "nodes": [
       "NODE_1_BUG_HUNT",

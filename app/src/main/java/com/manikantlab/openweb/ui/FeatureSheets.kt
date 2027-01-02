@@ -26,6 +26,7 @@ import com.manikantlab.openweb.data.Security
 import com.manikantlab.openweb.data.SiteConfig
 import com.manikantlab.openweb.data.SitePerm
 import com.manikantlab.openweb.data.Vault
+import com.manikantlab.openweb.data.VaultResult
 import com.manikantlab.openweb.editShortcutDialog
 import com.manikantlab.openweb.openTranslate
 import com.manikantlab.openweb.printCurrentPage
@@ -443,8 +444,13 @@ object FeatureSheets {
     // ------------------------------------------------------------------ biometric password vault
 
     fun showVault(activity: MainActivity) {
-        if (Prefs.get(activity).biometricLockPasswords && Vault.biometricAvailable(activity)) {
-            Vault.requireAuth(activity, "Unlock password vault", "Confirm it's you to view saved credentials") {
+        if (Prefs.get(activity).biometricLockPasswords) {
+            Vault.requireAuth(
+                activity,
+                "Unlock password vault",
+                "Confirm it's you to view saved credentials",
+                onDenied = { result -> Sheets.toast(activity, Vault.authMessage(result)) }
+            ) {
                 showVaultSheet(activity)
             }
         } else {
@@ -474,7 +480,17 @@ object FeatureSheets {
             )
             Controls.addRow(ctx, content, info, 4)
 
-            val list = Vault.loadCredentials(ctx)
+            val loaded = Vault.loadCredentialsChecked(ctx)
+            if (loaded is VaultResult.Failure) {
+                val message = Vault.failureMessage(loaded.reason)
+                Sheets.toast(ctx, message)
+                content.addView(
+                    Sheets.emptyState(ctx, R.drawable.ic_lock, "Vault unavailable", message),
+                    LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+                )
+                return@show
+            }
+            val list = (loaded as? VaultResult.Success)?.value.orEmpty()
             if (list.isEmpty()) {
                 content.addView(
                     Sheets.emptyState(ctx, R.drawable.ic_lock, "No saved credentials", "Store logins locally for the sites you use. Nothing is synced or uploaded."),
@@ -523,7 +539,12 @@ object FeatureSheets {
                     Sheets.toast(ctx, "Site, username and password are required")
                     return@pill
                 }
-                val list = Vault.loadCredentials(ctx).toMutableList()
+                val loaded = Vault.loadCredentialsChecked(ctx)
+                if (loaded is VaultResult.Failure) {
+                    Sheets.toast(ctx, Vault.failureMessage(loaded.reason))
+                    return@pill
+                }
+                val list = (loaded as? VaultResult.Success)?.value.orEmpty().toMutableList()
                 val updated = Credential(
                     id = existing?.id ?: Prefs.makeId("cred"),
                     site = site.take(120),
@@ -534,7 +555,11 @@ object FeatureSheets {
                 )
                 val idx = list.indexOfFirst { it.id == updated.id }
                 if (idx >= 0) list[idx] = updated else list.add(updated)
-                Vault.saveCredentials(ctx, list)
+                val saved = Vault.saveCredentialsChecked(ctx, list)
+                if (saved is VaultResult.Failure) {
+                    Sheets.toast(ctx, Vault.failureMessage(saved.reason))
+                    return@pill
+                }
                 Ui.hideKeyboard(passEdit)
                 Sheets.toast(ctx, "Credential encrypted in the vault")
                 d.dismiss()
@@ -544,7 +569,12 @@ object FeatureSheets {
             if (existing != null) {
                 if (prefs.biometricLockPasswords) {
                     val reveal = Sheets.pill(ctx, "Reveal password", primary = false) {
-                        Vault.requireAuth(activity, "Reveal password", "Confirm it's you to show ${existing.site}") {
+                        Vault.requireAuth(
+                            activity,
+                            "Reveal password",
+                            "Confirm it's you to show ${existing.site}",
+                            onDenied = { result -> Sheets.toast(activity, Vault.authMessage(result)) }
+                        ) {
                             passEdit.setText(existing.password)
                             Sheets.toast(ctx, "Password revealed")
                         }
@@ -557,8 +587,17 @@ object FeatureSheets {
                 }
                 Controls.addRow(ctx, content, copy, 8)
                 val del = Sheets.pill(ctx, "Delete credential", primary = false) {
-                    val list = Vault.loadCredentials(ctx).filter { it.id != existing.id }
-                    Vault.saveCredentials(ctx, list)
+                    val loaded = Vault.loadCredentialsChecked(ctx)
+                    if (loaded is VaultResult.Failure) {
+                        Sheets.toast(ctx, Vault.failureMessage(loaded.reason))
+                        return@pill
+                    }
+                    val list = (loaded as? VaultResult.Success)?.value.orEmpty().filter { it.id != existing.id }
+                    val saved = Vault.saveCredentialsChecked(ctx, list)
+                    if (saved is VaultResult.Failure) {
+                        Sheets.toast(ctx, Vault.failureMessage(saved.reason))
+                        return@pill
+                    }
                     Sheets.toast(ctx, "Credential deleted")
                     d.dismiss()
                     Handler(Looper.getMainLooper()).postDelayed({ showVaultSheet(activity) }, 160L)
