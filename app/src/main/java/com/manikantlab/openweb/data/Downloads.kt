@@ -149,6 +149,30 @@ object Downloads {
         return Security.httpsUpgrade(s)
     }
 
+    /**
+     * True only for well-formed, public HTTPS download URLs. Malformed authorities fail closed,
+     * cleartext / userinfo / local pages / loopback / LAN / metadata hosts are rejected.
+     */
+    fun isAllowedDownloadUrl(raw: String): Boolean {
+        val url = httpsOnly(raw) ?: return false
+        val parts = Security.parseUrlParts(url) ?: return false
+        if (parts.scheme != "https" || parts.hasUserInfo || parts.host.isEmpty()) return false
+        if (Security.isLocalPageUrl(url) || Security.isPrivateHost(parts.host)) return false
+        return Security.passesSsrfShield(emptySet(), url)
+    }
+
+    /** Resolves a redirect Location; returns null unless it stays on a public, well-formed HTTPS URL. */
+    fun resolveRedirectUrl(currentUrl: String, location: String?): String? {
+        val loc = location?.trim().orEmpty()
+        if (loc.isEmpty()) return null
+        val base = runCatching { URL(currentUrl) }.getOrNull() ?: return null
+        val target = runCatching { URL(base, loc).toString() }.getOrNull()?.trim() ?: return null
+        if (target.any { it.isWhitespace() || it.isISOControl() }) return null
+        if (!target.startsWith("https://", true)) return null
+        if (!isAllowedDownloadUrl(target)) return null
+        return target
+    }
+
     // ------------------------------------------------------------------ active job tracking
 
     class Job internal constructor(
@@ -225,7 +249,7 @@ object Downloads {
         onUpdate: (record: DownloadRecord, progress: Int, state: Int, message: String?) -> Unit
     ): Boolean {
         val url = httpsOnly(rawUrl) ?: return false
-        if (Security.isPrivateUrl(url)) return false
+        if (!isAllowedDownloadUrl(url)) return false
         val baseName = sanitizeFilename(suggestedName, url) ?: return false
         val app = context.applicationContext
         val prefs = Prefs.get(app)
@@ -272,9 +296,8 @@ object Downloads {
                         val location = conn.getHeaderField("Location")
                         conn.disconnect()
                         if (location.isNullOrBlank() || redirects >= 5) throw IllegalStateException("Too many redirects")
-                        val next = URL(current, location).toString()
-                        if (!next.startsWith("https://", true)) throw IllegalStateException("Insecure redirect blocked")
-                        if (Security.isPrivateUrl(next)) throw IllegalStateException("Local network redirect blocked")
+                        val next = resolveRedirectUrl(current.toString(), location)
+                            ?: throw IllegalStateException("Blocked insecure, malformed or local redirect")
                         current = URL(next)
                         redirects++
                         continue
