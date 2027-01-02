@@ -594,6 +594,19 @@ object Security {
 
     fun passesSsrfShield(prefs: Prefs, url: String): Boolean = passesSsrfShield(prefs.devWhitelist(), url)
 
+    /**
+     * Strict endpoint gate for user-configured remote services (e.g. Ask AI): public HTTPS only,
+     * no userinfo, no app-local pages and no loopback/LAN/metadata destinations.
+     */
+    fun isPublicHttpsUrl(raw: String): Boolean {
+        val url = raw.trim()
+        if (url.isEmpty()) return false
+        val parts = parseUrlParts(url) ?: return false
+        if (parts.scheme != "https" || parts.host.isEmpty() || parts.hasUserInfo) return false
+        if (isLocalPageUrl(url) || isPrivateHost(parts.host)) return false
+        return passesSsrfShield(emptySet(), url)
+    }
+
     private fun wildcardRegex(
         pattern: String,
         anchoredStart: Boolean,

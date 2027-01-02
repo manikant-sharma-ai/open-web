@@ -3,6 +3,7 @@ package com.manikantlab.openweb
 import android.view.Gravity
 import android.widget.LinearLayout
 import android.widget.TextView
+import com.manikantlab.openweb.data.AiEndpoint
 import com.manikantlab.openweb.data.Security
 import com.manikantlab.openweb.ui.Controls
 import com.manikantlab.openweb.ui.Glass
@@ -145,16 +146,11 @@ private fun MainActivity.showAskAiSheet(pageText: String, pageTitle: String, pag
 
 /** Executes an OpenAI-compatible chat completion on a background thread. */
 private fun MainActivity.runAiRequest(prompt: String, pageText: String, done: (Boolean, String) -> Unit) {
-    val endpointRaw = prefs.aiEndpoint.trim().trimEnd('/')
     val model = prefs.aiModel.trim()
     val key = prefs.aiApiKey.trim()
-    val endpoint = when {
-        endpointRaw.contains("/chat/completions") -> endpointRaw
-        endpointRaw.endsWith("/v1") -> "$endpointRaw/chat/completions"
-        else -> "$endpointRaw/v1/chat/completions"
-    }
-    if (!endpoint.startsWith("https://", true)) {
-        done(false, "The AI endpoint must use HTTPS.")
+    val endpoint = AiEndpoint.chatCompletionsUrl(prefs.aiEndpoint)
+    if (endpoint == null) {
+        done(false, "The AI endpoint must be a public HTTPS URL without credentials, query or fragment.")
         return
     }
     Thread {
@@ -178,6 +174,8 @@ private fun MainActivity.runAiRequest(prompt: String, pageText: String, done: (B
                 connectTimeout = 25_000
                 readTimeout = 60_000
                 doOutput = true
+                // A redirect could point at a private host or leak the Authorization header.
+                instanceFollowRedirects = false
                 setRequestProperty("Content-Type", "application/json")
                 setRequestProperty("Accept", "application/json")
                 setRequestProperty("Authorization", "Bearer $key")
