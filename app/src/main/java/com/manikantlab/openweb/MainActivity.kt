@@ -164,6 +164,8 @@ class MainActivity : AppCompatActivity() {
         var frozen: Boolean = false
         var autoSniffShown: Boolean = false
         var released: Boolean = false
+        /** Blocked localhost target waiting for the Error Card's one-tap "Allow localhost" action. */
+        var pendingLocalhostUrl: String? = null
         var longPressCleanup: (() -> Unit)? = null
         val docScripts: MutableList<ScriptHandler> = mutableListOf()
 
@@ -1431,6 +1433,10 @@ class MainActivity : AppCompatActivity() {
         val scheme = uri.scheme?.lowercase(Locale.US) ?: return true
         if (scheme == "https" || scheme == "http") {
             if (Security.isLocalPageUrl(raw)) {
+                if (mainFrame && uri.path == LocalPages.ALLOW_LOCALHOST_PATH) {
+                    handleAllowLocalhostAction(tab)
+                    return true
+                }
                 if (mainFrame) tab.sslError = false
                 return false
             }
@@ -1444,12 +1450,15 @@ class MainActivity : AppCompatActivity() {
                     loadErrorPage(
                         tab, "Blocked", "Navigation blocked",
                         "Open Web blocked this address. Private or local-network hosts are blocked by the SSRF shield unless explicitly whitelisted for local development, and insecure HTTP is upgraded or refused.",
-                        raw, null
+                        raw, null,
+                        allowLocalhost = Security.localhostWhitelistEntry(raw) != null
                     )
                     return true
                 }
                 return true
             }
+            // Any accepted real navigation leaves the blocked-localhost prompt behind.
+            tab.pendingLocalhostUrl = null
             if (!mainFrame) {
                 val rawParts = Security.parseUrlParts(raw)
                 val allowed = rawParts != null && (
@@ -1487,6 +1496,32 @@ class MainActivity : AppCompatActivity() {
         if (!mainFrame || !allowExternal) return true
         launchExternalScheme(uri)
         return true
+    }
+
+    /**
+     * Consumes the tab-scoped pending localhost target after the user taps "Allow localhost" on the
+     * Error Card. Only an exact loopback host:port previously blocked in this tab can be added.
+     */
+    private fun handleAllowLocalhostAction(tab: BrowserTab) {
+        val target = tab.pendingLocalhostUrl
+        tab.pendingLocalhostUrl = null
+        val entry = target?.let { Security.localhostWhitelistEntry(it) }
+        if (target == null || entry == null || !prefs.addDevWhitelist(entry)) {
+            Sheets.toast(this, "No blocked localhost address is waiting to be allowed")
+            return
+        }
+        val retry = prepareNavigationUrl(target)
+        if (retry == null) {
+            Sheets.toast(this, "Could not reopen localhost:${entry.substringAfter(':')}")
+            return
+        }
+        tab.loading = true
+        tab.webView.loadUrl(retry)
+        if (tab === activeTab) {
+            addressBar.setUrl(tab.url)
+            updateActiveChrome()
+            syncLoading()
+        }
     }
 
     private fun errorCodeLabel(error: android.webkit.WebResourceError?): String {
@@ -1612,9 +1647,18 @@ class MainActivity : AppCompatActivity() {
         return null
     }
 
-    private fun loadErrorPage(tab: BrowserTab, tag: String, title: String, message: String, url: String?, retryHref: String?) {
+    private fun loadErrorPage(
+        tab: BrowserTab,
+        tag: String,
+        title: String,
+        message: String,
+        url: String?,
+        retryHref: String?,
+        allowLocalhost: Boolean = false
+    ) {
         if (!isAlive || tab.released) return
-        val local = LocalPages.errorUrl(tag, title, message, url, retryHref)
+        val local = LocalPages.errorUrl(tag, title, message, url, retryHref, allowLocalhost)
+        tab.pendingLocalhostUrl = if (allowLocalhost) url else null
         tab.home = false
         tab.loading = true
         tab.webView.loadUrl(local)

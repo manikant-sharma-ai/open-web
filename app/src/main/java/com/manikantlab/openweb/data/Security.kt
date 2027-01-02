@@ -514,9 +514,13 @@ object Security {
         }
         if (looksLikeUrl(s)) {
             val whitelist = prefs.devWhitelist()
-            // Preserve cleartext only for explicitly whitelisted loopback host:port entries.
+            // Preserve cleartext only for explicitly whitelisted loopback host:port entries, or for
+            // an exact localhost candidate so the Error Card "Allow localhost" action can retry the
+            // same scheme after whitelisting (the SSRF shield still blocks it until then).
             if (s.startsWith("http://", true) && isDevAllowedParts(whitelist, s)) return s
+            if (s.startsWith("http://", true) && localhostWhitelistEntry(s) != null) return s
             if (!s.contains("://") && isDevAllowedParts(whitelist, "http://$s")) return "http://$s"
+            if (!s.contains("://") && localhostWhitelistEntry("http://$s") != null) return "http://$s"
             return normalizeAddress(s)
         }
         return buildSearchUrl(prefs.engine(prefs.searchEngineId).template, s)
@@ -546,6 +550,20 @@ object Security {
     }
 
     fun isDevAllowedUrl(prefs: Prefs, url: String): Boolean = isDevAllowedParts(prefs.devWhitelist(), url)
+
+    /**
+     * Canonical `host:port` entry for the Error Card one-tap "Allow localhost" action.
+     * Only exact http/https `localhost` or `127.0.0.1` URLs with an explicit valid port qualify;
+     * LAN, private, metadata, IPv6, subdomain, userinfo and default-port-only URLs return null.
+     */
+    fun localhostWhitelistEntry(url: String): String? {
+        val parts = parseUrlParts(url) ?: return null
+        if (parts.hasUserInfo) return null
+        if (parts.scheme != "http" && parts.scheme != "https") return null
+        if (!parts.explicitPort) return null
+        if (parts.host != "localhost" && parts.host != "127.0.0.1") return null
+        return normalizeDevWhitelistEntry("${parts.host}:${parts.port}")
+    }
 
     /** True only for exact internal pages served under https://openweb.local. */
     fun isLocalPageUrl(url: String): Boolean {
@@ -734,6 +752,8 @@ object Security {
 
 /** In-memory + on-disk pages served under https://openweb.local through shouldInterceptRequest. */
 object LocalPages {
+    const val ALLOW_LOCALHOST_PATH = "/__allow_localhost"
+
     private val pages = ConcurrentHashMap<String, String>()
     private val order = ArrayDeque<String>()
 
@@ -786,10 +806,20 @@ object LocalPages {
     )
 
     /** Clean monochrome local message page (SSL blocked / network error). */
-    fun messagePage(tag: String, title: String, message: String, url: String?, retryHref: String?): String {
+    fun messagePage(
+        tag: String,
+        title: String,
+        message: String,
+        url: String?,
+        retryHref: String?,
+        allowLocalhost: Boolean = false
+    ): String {
         val escapedUrl = if (url.isNullOrBlank()) "" else "<p class=\"muted\">${Security.escapeHtml(url)}</p>"
         val retry = if (!retryHref.isNullOrBlank()) {
             "<a class=\"btn\" href=\"${Security.escapeHtml(retryHref)}\">Try again</a>"
+        } else ""
+        val allow = if (allowLocalhost) {
+            "<a class=\"btn ghost\" href=\"https://${Security.LOCAL_HOST}$ALLOW_LOCALHOST_PATH\">Allow localhost</a>"
         } else ""
         val home = "<a class=\"btn\" href=\"https://duckduckgo.com/\">Go to home page</a>"
         return """<!doctype html><html><head><meta charset="utf-8">
@@ -811,11 +841,17 @@ a.btn{background:#f5f5f5;color:#0d0d0d}
 }
 </style></head><body><div class="card"><div class="tag">${Security.escapeHtml(tag)}</div>
 <h1>${Security.escapeHtml(title)}</h1><p>${Security.escapeHtml(message)}</p>$escapedUrl
-<div class="actions">$retry$home</div></div></body></html>"""
+<div class="actions">$allow$retry$home</div></div></body></html>"""
     }
 
-    fun errorUrl(tag: String, title: String, message: String, url: String?, retryHref: String?): String =
-        store(messagePage(tag, title, message, url, retryHref))
+    fun errorUrl(
+        tag: String,
+        title: String,
+        message: String,
+        url: String?,
+        retryHref: String?,
+        allowLocalhost: Boolean = false
+    ): String = store(messagePage(tag, title, message, url, retryHref, allowLocalhost))
 
     /** Strips active content from captured HTML before it is stored as an offline page. */
     fun sanitizeSavedHtml(html: String): String {
