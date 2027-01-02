@@ -22,6 +22,21 @@ class Prefs private constructor(context: Context) {
         @Volatile
         private var instance: Prefs? = null
 
+        /**
+         * Preference keys that must never be exported or restored from an untrusted profile backup:
+         * secrets, security switches that weaken locked-on protections (remote debugging, SSRF
+         * whitelist), AI endpoint settings that could redirect existing vault credentials, and
+         * runtime state that references local files or counters.
+         */
+        private val NON_RESTORABLE_PREFIXES = listOf(
+            "vault", "ai_", "secret", "dev_whitelist", "web_debugging", "downloads",
+            "saved_tabs", "saved_pages", "total_trackers"
+        )
+
+        /** True only for user preferences that are safe to export and restore from a backup. */
+        fun isRestorablePrefKey(key: String): Boolean =
+            key.isNotBlank() && NON_RESTORABLE_PREFIXES.none { key.startsWith(it) }
+
         fun get(context: Context): Prefs =
             instance ?: synchronized(this) {
                 instance ?: Prefs(context).also { instance = it }
@@ -980,7 +995,7 @@ class Prefs private constructor(context: Context) {
     fun exportablePrefs(): Map<String, Any?> {
         val out = LinkedHashMap<String, Any?>()
         sp.all.forEach { (k, v) ->
-            if (SECRET_KEY_PREFIXES.none { k.startsWith(it) }) out[k] = v
+            if (SECRET_KEY_PREFIXES.none { k.startsWith(it) } && isRestorablePrefKey(k)) out[k] = v
         }
         return out
     }
@@ -989,7 +1004,7 @@ class Prefs private constructor(context: Context) {
     fun restorePrefs(map: Map<String, Any?>) {
         val edit = sp.edit()
         map.forEach { (k, v) ->
-            if (SECRET_KEY_PREFIXES.none { k.startsWith(it) }) {
+            if (SECRET_KEY_PREFIXES.none { k.startsWith(it) } && isRestorablePrefKey(k)) {
                 when (v) {
                     is Boolean -> edit.putBoolean(k, v)
                     is Int -> edit.putInt(k, v)
